@@ -1,4 +1,5 @@
 import base64
+import copy
 import gzip
 import hashlib
 import hmac
@@ -26,7 +27,7 @@ import streamlit as st
 st.set_page_config(page_title="CellphoneS Audit Platform", page_icon="📱",
                    layout="wide", initial_sidebar_state="auto")
 
-APP_VERSION = "6.11.0"
+APP_VERSION = "7.0.0"
 CPS_ITEMS = ["Demo", "Tủ máy", "Vách/Đảo", "CellphoneS"]
 DTV_ITEMS = ["Trade Audit DTV"]
 PLUS_ITEMS = [f"Plus {i}" for i in range(1, 6)]
@@ -4236,6 +4237,8 @@ SAL_DEFAULT = {
     "plus_cps": 50000, "plus_dtv": 75000, "myst": 250000,   # cost visit Trade Audit Plus (CPS/DTV) và Khách hàng bí mật
     "sup_trade": 50000, "sup_plus_cps": 15000, "sup_plus_dtv": 20000, "sup_myst": 50000,  # cost hỗ trợ Lead
     "photo": 30000, "reject": 20000,               # trừ Admin hỗ trợ up hình / trừ plan từ chối-bổ sung (mỗi mục)
+    "data_mat": 30000, "vipham": 50000,            # cộng hỗ trợ data mất (mỗi lượt) / trừ vi phạm (mỗi lỗi) – theo bảng lương tháng 10/2026
+    "late_in": 0.2, "late_after": 0.5,             # trễ tiến độ trong / sau thời gian bổ sung: trừ 20% / 50% phí dịch vụ của lượt
     "hi_provinces": ["Hà Nội", "Hồ Chí Minh", "Bình Dương"],
     "no_support_leads": ["Trần Trung Nghĩa"],      # Lead không nhận cost hỗ trợ Lead (như bảng lương tháng 4)
     "campus_on": True,  # kỳ có CAMPUS: chỉ tháng nào có cơ sở CAMPUS mới tính (từ 12/2026 mặc định tắt)
@@ -4628,14 +4631,864 @@ def salary_excel(period, rows, bylead, units, roster, cfg, qc=None):
     return to_excel_multi(sheets)
 
 
+# =====================================================================
+# Bảng lương theo mẫu CellphoneS Field Lead (tháng 10/2026): Data theo lượt, khấu trừ, chia thu nhập cho nhân sự
+# =====================================================================
+_EMBEDDED_SAL_TEMPLATE = """
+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"""
+PROV_NAME = {'BGI': 'Bắc Giang', 'LSO': 'Lạng Sơn', 'GLA': 'Gia Lai', 'BNI': 'Bắc Ninh', 'HNO': 'Hà Nội', 'DNA': 'Đà Nẵng',
+             'HTI': 'Hà Tĩnh', 'HDU': 'Hải Dương', 'HPH': 'Hải Phòng', 'HUE': 'Huế', 'NDI': 'Nam Định', 'NAN': 'Nghệ An',
+             'PTH': 'Phú Thọ', 'QBI': 'Quảng Bình', 'QNI': 'Quảng Ninh', 'TBI': 'Thái Bình', 'TNG': 'Thái Nguyên',
+             'NBI': 'Ninh Bình', 'THO': 'Thanh Hóa', 'VPH': 'Vĩnh Phúc', 'BDI': 'Bình Định', 'BPH': 'Bình Phước',
+             'BTH': 'Bình Thuận', 'DLA': 'Đắk Lắk', 'KHO': 'Khánh Hoà', 'LDO': 'Lâm Đồng', 'NTH': 'Ninh Thuận',
+             'QNG': 'Quảng Ngãi', 'TNI': 'Tây Ninh', 'BRI': 'Bà Rịa Vũng Tàu', 'BDU': 'Bình Dương', 'DON': 'Đồng Nai',
+             'HCM': 'Hồ Chí Minh', 'BTR': 'Bến Tre', 'TGI': 'Tiền Giang', 'TVI': 'Trà Vinh', 'AGI': 'An Giang',
+             'DTH': 'Đồng Tháp', 'LAN': 'Long An', 'BLI': 'Bạc Liêu', 'CMA': 'Cà Mau', 'CTH': 'Cần Thơ', 'KGI': 'Kiên Giang',
+             'STR': 'Sóc Trăng', 'VLO': 'Vĩnh Long', 'VTA': 'Vũng Tàu'}
+HM_TRADE, HM_PLUS, HM_KHBM = "Trade Audit", "Trade Audit Plus", "Khách hàng bí mật"
+HM_LIST = [HM_TRADE, HM_PLUS, HM_KHBM]
+SYS_ORDER = {"CPS": 0, "DTV": 1, "CAM": 2}
+PROV_ORDER = {"Hà Nội": 0, "Hồ Chí Minh": 1, "Bình Dương": 2, "Others": 3}
+LEAD_ORDER = ["Vũ Hoài Nam", "Đỗ Quang Tiến", "Ngô Tuấn Cảnh", "Trần Trung Nghĩa", "Giang Văn Huy"]
+NO_PERF = "(chưa rõ người thực hiện)"
+PAY_COMPONENTS = ["Lương thực hiện", "Hỗ trợ Lead", "Hỗ trợ data mất", "Trừ trễ tiến độ (trong thời gian)",
+                  "Trừ trễ tiến độ (sau thời gian)", "Trừ vi phạm", "Trừ từ chối/bổ sung"]
+
+
+def lead_rank(x):
+    return (LEAD_ORDER.index(x) if x in LEAD_ORDER else len(LEAD_ORDER), str(x))
+
+
+def tinh_of_code(code):
+    parts = str(code).split("-")
+    return PROV_NAME.get(parts[1], "") if len(parts) > 1 else ""
+
+
+def _split_int(amount, weights):
+    """Chia một số tiền nguyên theo trọng số; phần dư dồn cho người có trọng số lớn nhất để tổng khớp tuyệt đối."""
+    amount = int(round(amount))
+    names = list(weights)
+    if not names:
+        return {}
+    tot = float(sum(weights.values())) or float(len(names))
+    w = {n: (weights[n] if sum(weights.values()) else 1) for n in names}
+    out = {n: int(amount * w[n] / tot) for n in names}
+    out[max(names, key=lambda n: w[n])] += amount - sum(out.values())
+    return out
+
+
+def _fmt_dmy(v):
+    try:
+        return pd.Timestamp(v).strftime("%d/%m/%Y") if pd.notna(v) else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def payroll_ledger(rounds, cfg, PD):
+    """Mỗi dòng = một LƯỢT tính lương (giống sheet Data của bảng lương): cửa hàng × đợt × hạng mục
+    (Trade Audit / Trade Audit Plus / Khách hàng bí mật), kèm người thực hiện theo raw và các đánh dấu khấu trừ."""
+    basis, cnt = cfg.get("basis", "qc"), cfg["count"]
+    sl, marks = PD.get("store_lead", {}), PD.get("marks", {})
+    colc = "Hoàn thành" if basis == "qc" else "Đã up"
+    out = []
+
+    def unit(short, label, code, sys_, hm, plans, lead):
+        key = f"{short}|{code}|{hm}"
+        names = plans["Field name"].map(clean_name).replace("", NO_PERF)
+        perf = {k: int(v) for k, v in names.value_counts().items()}
+        th = pd.to_datetime(plans["th_date"], errors="coerce") if "th_date" in plans.columns else pd.Series(pd.NaT, index=plans.index)
+        last = plans.loc[th.fillna(pd.Timestamp(0)).idxmax()] if len(plans) else None
+        mk = marks.get(key, {})
+        out.append({"key": key, "Chấm": label, "Tên Plan": "" if last is None else str(last["Tên Plan"]), "Hệ thống": sys_,
+                    "Mã cửa hàng": code, "Tên Leader": "" if last is None else str(last.get("lead_raw", "") or ""),
+                    "Tỉnh": tinh_of_code(code), "Province": prov_of_code(code), "Field Lead": sl.get(code, lead) or "Chưa gán",
+                    "Hạng mục": hm, "Ngày thực hiện": _fmt_dmy(th.max()),
+                    "Trễ trong TG": bool(mk.get("in")), "Trễ sau TG": bool(mk.get("after")),
+                    "Vi phạm": int(mk.get("vp", 0) or 0), "Data mất": bool(mk.get("mat")), "Note": str(mk.get("note", "") or ""),
+                    "Người thực hiện": ", ".join(perf) if perf else NO_PERF, "_perf": perf,
+                    "Người thụ hưởng thay thế": str(mk.get("ben", "") or ""), "Số plan": int(len(plans))})
+
+    for label, short in (("Lần 1", "L1"), ("Lần 2", "L2")):
+        P = rounds.get(label)
+        if P is None or P.empty:
+            continue
+        sp = store_progress_df(P)
+        best = pick_best(P[P["Nghiệp vụ"] == "Trade"])
+        plus = P[P["Nghiệp vụ"] == "Plus"]
+        for _, r in sp.iterrows():
+            code, sys_ = r["store"], r["Hệ thống"]
+            comp = list(r["comp"].values())
+            tr_ok = all(v["st"] == "DONE" for v in comp) if basis == "qc" else all(v["up"] for v in comp)
+            if tr_ok and cnt["Trade" if sys_ == "CPS" else "DTV"][short]:
+                unit(short, label, code, sys_, HM_TRADE, best[best["store"] == code], r["Lead"])
+            if r["Plus cần"] and cnt["Plus"][short]:
+                n_ok = r["Plus hoàn thành"] if basis == "qc" else r["Plus đã up"]
+                if n_ok >= r["Plus cần"]:
+                    g = plus[plus["store"] == code]
+                    unit(short, label, code, sys_, HM_PLUS, g[g[colc]], r["Lead"])
+        if cnt["Mystery"][short]:
+            my = P[(P["Nghiệp vụ"] == "Mystery") & (P["Hệ thống"] != "CAMPUS")]
+            for code, g in my.groupby("store"):
+                gg = g[g[colc]]
+                if len(gg):
+                    unit(short, label, code, "CPS", HM_KHBM, gg, g["Lead"].iloc[0])
+        if cfg.get("campus_on", True) and cnt["Campus"][short]:
+            for code, g in P[P["Hệ thống"] == "CAMPUS"].groupby("store"):
+                if bool(g[colc].all()):
+                    unit(short, label, code, "CAM", HM_KHBM, g, g["Lead"].iloc[0])
+    return out
+
+
+def payroll_rejects(rounds, PD):
+    """Danh sách plan bị QC từ chối / yêu cầu bổ sung trong kỳ (giống sheet 'Data tu choi'); CAMPUS không thuộc cơ chế trừ."""
+    sl, seen, out = PD.get("store_lead", {}), set(), []
+    kind = {"Trade": HM_TRADE, "Plus": HM_PLUS, "Mystery": HM_KHBM}
+    for label, P in rounds.items():
+        if P is None or P.empty or "Từng bị trả về" not in P.columns:
+            continue
+        x = P[P["Từng bị trả về"] & (P["Hệ thống"] != "CAMPUS")]
+        for _, r in x.iterrows():
+            if r["Tên Plan"] in seen:
+                continue
+            seen.add(r["Tên Plan"])
+            sys_ = "DTV" if r["Hệ thống"] == "DTV" else "CPS"
+            out.append({"Tên plan": r["Tên Plan"], "Chấm": label, "Hệ thống": sys_, "Mã cửa hàng": r["store"],
+                        "Tên nhân viên thực hiện": clean_name(r["Field name"]) or NO_PERF, "Tên Leader": r.get("lead_raw", "") or "",
+                        "Trade audit type": kind.get(r["Nghiệp vụ"], r["Nghiệp vụ"]), "Tên auditer": r.get("auditor", "") or "",
+                        "Số lần từ chối plan": int(r.get("Số lần bị trả về", 1) or 1), "Lý do (QC note)": r.get("Ghi chú QC", "") or "",
+                        "Admin note": "", "Field Lead": sl.get(r["store"], r["Lead"]) or "Chưa gán", "Province": prov_of_code(r["store"])})
+    return out
+
+
+def unit_rates(u, cfg):
+    """(phí visit, hỗ trợ Lead) của một lượt – đúng như các cột I:N của sheet Bang luong."""
+    hi, sys_, hm = u["Province"] in cfg["hi_provinces"], u["Hệ thống"], u["Hạng mục"]
+    if hm == HM_TRADE:
+        v, s = (cfg["trade_hi"] if hi else cfg["trade_lo"]), cfg["sup_trade"]
+    elif hm == HM_PLUS:
+        v, s = (cfg["plus_cps"], cfg["sup_plus_cps"]) if sys_ == "CPS" else (cfg["plus_dtv"], cfg["sup_plus_dtv"])
+    else:
+        v, s = (cfg["campus"], cfg["sup_campus"]) if sys_ == "CAM" else (cfg["myst"], cfg["sup_myst"])
+    if u["Field Lead"] in cfg["no_support_leads"]:
+        s = 0
+    return int(v), int(s)
+
+
+def payroll_compute(ledger, rejects, cfg, PD):
+    """Tính lương: bảng theo Lead × Hệ thống × Tỉnh (sheet Bang luong), tổng theo Lead, và chia chi tiết cho từng người nhận lương.
+    Người nhận = người có tên trong raw; nếu nhập 'Người thụ hưởng thay thế' (theo lượt, hoặc theo người) thì chuyển cho người đó."""
+    rep = {k: v for k, v in PD.get("replace", {}).items() if str(v).strip()}
+
+    def ben(name):
+        return str(rep.get(norm(name), "") or "").strip() or name
+
+    lines = []
+
+    def add(b, lead, comp, amt, perf, key="", note=""):
+        if amt:
+            lines.append({"Người nhận lương": b, "Field Lead": lead, "Khoản": comp, "Số tiền": int(amt),
+                          "Người thực hiện (raw)": perf, "Mã lượt": key, "Ghi chú": note})
+
+    li, la, vpr, mat = float(cfg["late_in"]), float(cfg["late_after"]), int(cfg["vipham"]), int(cfg["data_mat"])
+    agg = {}
+    for u in ledger:
+        v, s = unit_rates(u, cfg)
+        lead = u["Field Lead"]
+        k = (lead, u["Hệ thống"], u["Province"])
+        a = agg.setdefault(k, {"n": {h: 0 for h in HM_LIST}, "in": {h: 0 for h in HM_LIST}, "after": {h: 0 for h in HM_LIST},
+                               "U": 0, "W": 0, "X": 0, "rate": {}})
+        a["n"][u["Hạng mục"]] += 1
+        a["rate"][u["Hạng mục"]] = (v, s)
+        a["in"][u["Hạng mục"]] += int(u["Trễ trong TG"])
+        a["after"][u["Hạng mục"]] += int(u["Trễ sau TG"])
+        a["U"] += int(u["Data mất"])
+        a["W"] += int(u["Vi phạm"])
+        if u["Người thụ hưởng thay thế"].strip():
+            w = {u["Người thụ hưởng thay thế"].strip(): 1}
+            src = {u["Người thụ hưởng thay thế"].strip(): u["Người thực hiện"]}
+        else:
+            w, src = {}, {}
+            for p, c in u["_perf"].items():
+                b = ben(p)
+                w[b] = w.get(b, 0) + c
+                src[b] = ", ".join(x for x in [src.get(b, ""), p] if x)
+        lp = ben(lead)
+        key = u["key"]
+        for b, x in _split_int(v, w).items():
+            add(b, lead, "Lương thực hiện", x, src[b], key)
+        add(lp, lead, "Hỗ trợ Lead", s, lead, key)
+        for flag, rate, comp in (("Trễ trong TG", li, "Trừ trễ tiến độ (trong thời gian)"), ("Trễ sau TG", la, "Trừ trễ tiến độ (sau thời gian)")):
+            if u[flag]:
+                for b, x in _split_int(v * rate, w).items():
+                    add(b, lead, comp, -x, src[b], key)
+                add(lp, lead, comp, -int(round(s * rate)), lead, key)
+        if u["Vi phạm"]:
+            for b, x in _split_int(u["Vi phạm"] * vpr, w).items():
+                add(b, lead, "Trừ vi phạm", -x, src[b], key)
+        if u["Data mất"]:
+            for b, x in _split_int(mat, w).items():
+                add(b, lead, "Hỗ trợ data mất", x, src[b], key)
+    rej_cnt = {}
+    for r in rejects:
+        k = (r["Field Lead"], r["Hệ thống"], r["Province"])
+        agg.setdefault(k, {"n": {h: 0 for h in HM_LIST}, "in": {h: 0 for h in HM_LIST}, "after": {h: 0 for h in HM_LIST},
+                           "U": 0, "W": 0, "X": 0, "rate": {}})["X"] += 1
+        rej_cnt[r["Field Lead"]] = rej_cnt.get(r["Field Lead"], 0) + 1
+        add(ben(r["Tên nhân viên thực hiện"]), r["Field Lead"], "Trừ từ chối/bổ sung", -int(cfg["reject"]), r["Tên nhân viên thực hiện"],
+            r["Tên plan"])
+    ro = cfg.get("reject_override", {}) or {}
+    adj = {ld: int(ro[ld]) - rej_cnt.get(ld, 0) for ld in ro if str(ro[ld]).strip() != "" and int(ro[ld]) != rej_cnt.get(ld, 0)}
+    for ld, d in adj.items():
+        add(ben(ld), ld, "Trừ từ chối/bổ sung", -d * int(cfg["reject"]), ld, "", "Điều chỉnh số plan từ chối nhập tay")
+    rows = []
+    for (lead, sys_, prov) in sorted(agg, key=lambda k: (lead_rank(k[0]), SYS_ORDER.get(k[1], 9), PROV_ORDER.get(k[2], 9))):
+        a = agg[(lead, sys_, prov)]
+        tmp = {"Province": prov, "Hệ thống": sys_, "Field Lead": lead}
+        rate = {h: a["rate"].get(h) or unit_rates({**tmp, "Hạng mục": h}, cfg) for h in HM_LIST}
+        n, i_, o_ = a["n"], a["in"], a["after"]
+        Y = sum(n[h] * rate[h][0] for h in HM_LIST)
+        Z = sum(n[h] * rate[h][1] for h in HM_LIST)
+        AB = int(round(sum(i_[h] * (rate[h][0] + rate[h][1]) for h in HM_LIST) * li))
+        AC = int(round(sum(o_[h] * (rate[h][0] + rate[h][1]) for h in HM_LIST) * la))
+        rows.append({"Field Lead": lead, "Hệ thống": sys_, "Province": prov, HM_TRADE: n[HM_TRADE], HM_PLUS: n[HM_PLUS], HM_KHBM: n[HM_KHBM],
+                     "Total": sum(n.values()), "Trễ trong TG": sum(i_.values()), "Trễ sau TG": sum(o_.values()),
+                     "Mất (hỗ trợ)": a["U"], "Vi phạm (lỗi)": a["W"], "Từ chối/ bổ sung": a["X"],
+                     "Lương thực hiện": Y, "Hỗ trợ Lead": Z, "Hỗ trợ data mất": a["U"] * mat,
+                     "Trừ trễ (trong TG)": AB, "Trừ trễ (sau TG)": AC, "Trừ vi phạm": a["W"] * vpr,
+                     "Trừ từ chối/bổ sung": a["X"] * int(cfg["reject"]), "_rate": {h: list(rate[h]) for h in HM_LIST},
+                     "_late": {h: [i_[h], o_[h]] for h in HM_LIST}})
+    seen_lead = set()
+    for r in rows:  # điều chỉnh số plan từ chối nhập tay: cộng vào dòng đầu tiên của Lead
+        if r["Field Lead"] in adj and r["Field Lead"] not in seen_lead:
+            r["Từ chối/ bổ sung"] += adj[r["Field Lead"]]
+            r["Trừ từ chối/bổ sung"] += adj[r["Field Lead"]] * int(cfg["reject"])
+            r["_adj"] = adj[r["Field Lead"]]
+        seen_lead.add(r["Field Lead"])
+    for r in rows:
+        r["Total lương"] = (r["Lương thực hiện"] + r["Hỗ trợ Lead"] + r["Hỗ trợ data mất"] - r["Trừ trễ (trong TG)"]
+                            - r["Trừ trễ (sau TG)"] - r["Trừ vi phạm"] - r["Trừ từ chối/bổ sung"])
+    R = pd.DataFrame(rows)
+    money = ["Lương thực hiện", "Hỗ trợ Lead", "Hỗ trợ data mất", "Trừ trễ (trong TG)", "Trừ trễ (sau TG)", "Trừ vi phạm",
+             "Trừ từ chối/bổ sung", "Total lương"]
+    if R.empty:
+        bylead = pd.DataFrame(columns=["Field Lead"] + money)
+    else:
+        bylead = R.groupby("Field Lead", sort=False)[[HM_TRADE, HM_PLUS, HM_KHBM, "Mất (hỗ trợ)", "Vi phạm (lỗi)", "Từ chối/ bổ sung"] + money].sum().reset_index()
+    L = pd.DataFrame(lines, columns=["Người nhận lương", "Field Lead", "Khoản", "Số tiền", "Người thực hiện (raw)", "Mã lượt", "Ghi chú"])
+    if L.empty:
+        staff = pd.DataFrame(columns=["Người nhận lương", "Field Lead"] + PAY_COMPONENTS + ["Tổng nhận", "Thu nhập từ (người thực hiện theo raw)", "Số lượt"])
+    else:
+        staff = L.pivot_table(index=["Người nhận lương", "Field Lead"], columns="Khoản", values="Số tiền", aggfunc="sum", fill_value=0)
+        for c in PAY_COMPONENTS:
+            if c not in staff.columns:
+                staff[c] = 0
+        staff = staff[PAY_COMPONENTS].reset_index()
+        staff["Tổng nhận"] = staff[PAY_COMPONENTS].sum(axis=1)
+        for c in PAY_COMPONENTS[3:]:
+            staff[c] = -staff[c]  # các khoản trừ hiển thị số dương
+        frm = L.groupby(["Người nhận lương", "Field Lead"])["Người thực hiện (raw)"].agg(
+            lambda s: ", ".join(sorted({p.strip() for x in s for p in str(x).split(",") if p.strip()})))
+        nunit = L[L["Mã lượt"].str.contains(r"\|", regex=True)].groupby(["Người nhận lương", "Field Lead"])["Mã lượt"].nunique()
+        staff["Thu nhập từ (người thực hiện theo raw)"] = [frm.get((a, b), "") for a, b in zip(staff["Người nhận lương"], staff["Field Lead"])]
+        staff["Số lượt"] = [int(nunit.get((a, b), 0)) for a, b in zip(staff["Người nhận lương"], staff["Field Lead"])]
+        staff = staff.assign(_r=staff["Field Lead"].map(lead_rank)).sort_values(["_r", "Tổng nhận"], ascending=[True, False]).drop(columns="_r").reset_index(drop=True)
+    return {"rows": R, "bylead": bylead, "lines": L, "staff": staff}
+
+
+# ---------- Xuất Excel theo đúng bố cục file mẫu ----------
+def _tpl_wb():
+    return openpyxl.load_workbook(io.BytesIO(_decode_embedded(_EMBEDDED_SAL_TEMPLATE)))
+
+
+def _cp_style(dst, src):
+    dst.font, dst.fill, dst.border = copy.copy(src.font), copy.copy(src.fill), copy.copy(src.border)
+    dst.alignment, dst.number_format = copy.copy(src.alignment), src.number_format
+
+
+def parse_pii_file(data):
+    """Đọc thông tin cá nhân (ngày bắt đầu, ngày sinh, CCCD, tài khoản…) từ sheet 'Chuyen khoan' của một file bảng lương cũ.
+    Chỉ dùng trong bộ nhớ khi xuất file, KHÔNG lưu lên máy chủ."""
+    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    ws = wb["Chuyen khoan"] if "Chuyen khoan" in wb.sheetnames else wb.worksheets[0]
+    rows = list(ws.iter_rows(max_col=16, values_only=True))
+    h = next((i for i, r in enumerate(rows) if any(norm(x).startswith("ho va ten") for x in r if x)), None)
+    if h is None:
+        return {}
+    name_c = next(j for j, x in enumerate(rows[h]) if x and norm(x).startswith("ho va ten"))
+    out = {}
+    for r in rows[h + 1:]:
+        nm = r[name_c] if len(r) > name_c else None
+        if not nm or norm(nm) in ("tong cong", "luong kpi"):
+            continue
+        out[norm(nm)] = {"C": r[2], **{chr(ord("E") + i): (r[4 + i] if len(r) > 4 + i else None) for i in range(9)}}
+    return out
+
+
+def payroll_workbook(snap, lead=None, pii=None):
+    """Tạo file Excel theo bố cục mẫu: Chuyen khoan, Bang luong (công thức như mẫu), Data, Data tu choi, Data mat,
+    cộng 2 sheet đối chiếu: Tong hop nhan su, Chi tiet nhan su. lead=… thì chỉ xuất team của Lead đó."""
+    cfg = sal_merge(snap.get("cfg"))
+    ledger = [u for u in snap["ledger"] if lead is None or u["Field Lead"] == lead]
+    rejects = [r for r in snap["rejects"] if lead is None or r["Field Lead"] == lead]
+    rows = [r for r in snap["rows"] if lead is None or r["Field Lead"] == lead]
+    staff = [s for s in snap["staff"] if lead is None or s["Field Lead"] == lead]
+    lines = [x for x in snap["lines"] if lead is None or x["Field Lead"] == lead]
+    leads = sorted({r["Field Lead"] for r in rows} | {s["Field Lead"] for s in staff}, key=lead_rank)
+    wb = _tpl_wb()
+    li, la = float(cfg["late_in"]), float(cfg["late_after"])
+
+    # ---------- Data ----------
+    d = wb["Data"]
+    hdr_s, row_s = [d.cell(8, c) for c in range(1, 16)], [d.cell(9, c) for c in range(1, 16)]
+    extra = ["Người thực hiện (theo raw)", "Người thụ hưởng thay thế", "Data mất (x)", "Số plan trong lượt", "Mã lượt"]
+    for j, h in enumerate(extra):
+        c = d.cell(8, 16 + j, h)
+        _cp_style(c, hdr_s[1])
+        d.column_dimensions[openpyxl.utils.get_column_letter(16 + j)].width = 22
+    for i, u in enumerate(ledger):
+        r = 9 + i
+        vals = [i + 1, u["Tên Plan"], u["Chấm"], u["Hệ thống"], u["Mã cửa hàng"], u["Tên Leader"], u["Tỉnh"], u["Province"],
+                u["Field Lead"], u["Hạng mục"], u["Ngày thực hiện"], "x" if u["Trễ trong TG"] else None,
+                "x" if u["Trễ sau TG"] else None, u["Vi phạm"] or None, u["Note"] or None,
+                u["Người thực hiện"], u["Người thụ hưởng thay thế"] or None, "x" if u["Data mất"] else None, u["Số plan"], u["key"]]
+        for c, v in enumerate(vals, 1):
+            cell = d.cell(r, c, v)
+            _cp_style(cell, row_s[min(c, 15) - 1])
+    last = 8 + max(len(ledger), 1)
+    d["C7"], d["L7"], d["M7"], d["N7"] = f"=COUNTA(C9:C{last})", f'=COUNTIF(L9:L{last},"x")', f'=COUNTIF(M9:M{last},"x")', f"=SUM(N9:N{last})"
+    d.freeze_panes = "C9"
+    d.auto_filter.ref = f"A8:T{last}"
+
+    # ---------- Data tu choi ----------
+    t = wb["Data tu choi"]
+    th, tr = t.cell(1, 1), t.cell(2, 1)
+    for j, h in enumerate(["Field Lead", "Province", "Người chịu trừ (sau thay thế)"]):
+        _cp_style(t.cell(1, 12 + j, h), th)
+        t.column_dimensions[openpyxl.utils.get_column_letter(12 + j)].width = 22
+    rep = snap.get("replace", {})
+    for i, x in enumerate(rejects):
+        b = str(rep.get(norm(x["Tên nhân viên thực hiện"]), "") or "").strip() or x["Tên nhân viên thực hiện"]
+        vals = [x["Tên plan"], x["Chấm"], x["Hệ thống"], x["Mã cửa hàng"], x["Tên nhân viên thực hiện"], x["Tên Leader"],
+                x["Trade audit type"], x["Tên auditer"], x["Số lần từ chối plan"], x["Lý do (QC note)"], x["Admin note"] or None,
+                x["Field Lead"], x["Province"], b]
+        for c, v in enumerate(vals, 1):
+            _cp_style(t.cell(2 + i, c, v), tr)
+    t.freeze_panes = "A2"
+    t.auto_filter.ref = f"A1:N{1 + max(len(rejects), 1)}"
+
+    # ---------- Data mat ----------
+    m = wb["Data mat"]
+    mh, mr = m.cell(1, 1), m.cell(2, 1)
+    for j, h in enumerate(["Hệ thống", "Province", "Chấm", "Hạng mục", "Người nhận hỗ trợ"]):
+        _cp_style(m.cell(1, 4 + j, h), mh)
+        m.column_dimensions[openpyxl.utils.get_column_letter(4 + j)].width = 20
+    m.column_dimensions["B"].width, m.column_dimensions["C"].width = 26, 20
+    mats = [u for u in ledger if u["Data mất"]]
+    for i, u in enumerate(mats):
+        b = u["Người thụ hưởng thay thế"] or u["Người thực hiện"]
+        for c, v in enumerate([i + 1, u["Mã cửa hàng"], u["Field Lead"], u["Hệ thống"], u["Province"], u["Chấm"], u["Hạng mục"], b], 1):
+            _cp_style(m.cell(2 + i, c, v), mr)
+
+    # ---------- Bang luong ----------
+    bl = wb["Bang luong"]
+    st6 = {c: bl.cell(6, c) for c in range(1, 46)}
+    st7 = {c: bl.cell(7, c) for c in range(1, 46)}
+    st6 = {c: copy.copy(v._style) for c, v in st6.items()}
+    st7 = {c: copy.copy(v._style) for c, v in st7.items()}
+    for addr, v in {"J1": cfg["plus_dtv"], "M1": cfg["sup_plus_dtv"], "I2": cfg["trade_lo"], "K2": cfg["campus"], "N2": cfg["sup_campus"],
+                    "I3": cfg["trade_hi"], "J3": cfg["plus_cps"], "K3": cfg["myst"], "L3": cfg["sup_trade"], "M3": cfg["sup_plus_cps"],
+                    "N3": cfg["sup_myst"], "U3": cfg["data_mat"], "V3": None, "W3": cfg["vipham"], "X3": cfg["reject"]}.items():
+        bl[addr] = v
+    bl["N2"]._style = copy.copy(bl["N3"]._style)
+    bl["O4"] = f"Data trễ tiến độ - trong thời gian bổ sung (trừ {li:.0%} Phí dịch vụ)"
+    bl["R4"] = f"Data trễ tiến độ sau thời gian bổ sung (trừ {la:.0%} phí dịch vụ)"
+    bl["AG3"] = "Đơn giá: dòng 1 DTV · dòng 2 tỉnh khác / CAMPUS · dòng 3 CPS (HN, HCM, BD). U3 hỗ trợ data mất, W3 vi phạm, X3 từ chối"
+    q = "Data!"
+    n_rows = max(len(rows), 1)
+    for i, x in enumerate(rows):
+        r = 6 + i
+        for c in range(1, 34):
+            bl.cell(r, c)._style = copy.copy(st6[c])
+        nos = x["Field Lead"] in cfg["no_support_leads"]
+        f = {
+            "A": i + 1, "B": x["Field Lead"], "C": x["Hệ thống"], "D": x["Province"],
+            "E": f"=COUNTIFS({q}$I:$I,$B{r},{q}$D:$D,$C{r},{q}$H:$H,$D{r},{q}$J:$J,E$5)",
+            "F": f"=COUNTIFS({q}$I:$I,$B{r},{q}$D:$D,$C{r},{q}$H:$H,$D{r},{q}$J:$J,F$5)",
+            "G": f"=COUNTIFS({q}$I:$I,$B{r},{q}$D:$D,$C{r},{q}$H:$H,$D{r},{q}$J:$J,G$5)",
+            "H": f"=SUM(E{r}:G{r})",
+            "I": f'=IF(OR(D{r}="Hà Nội",D{r}="Hồ Chí Minh",D{r}="Bình Dương"),$I$3,$I$2)',
+            "J": f'=IF(C{r}="CPS",$J$3,$J$1)', "K": f'=IF(OR(C{r}="CPS",C{r}="DTV"),$K$3,$K$2)',
+            "L": None if nos else "=$L$3", "M": None if nos else f'=IF(C{r}="CPS",$M$3,$M$1)',
+            "N": None if nos else f'=IF(C{r}="CAM",$N$2,$N$3)',
+            "U": f"=COUNTIFS('Data mat'!$C:$C,$B{r},'Data mat'!$D:$D,$C{r},'Data mat'!$E:$E,$D{r})",
+            "V": f"=SUM(O{r}:T{r})", "W": f"=SUMIFS({q}$N:$N,{q}$I:$I,$B{r},{q}$D:$D,$C{r},{q}$H:$H,$D{r})",
+            "X": f"=COUNTIFS('Data tu choi'!$L:$L,$B{r},'Data tu choi'!$C:$C,$C{r},'Data tu choi'!$M:$M,$D{r})" + (f"+{x['_adj']}" if x.get("_adj") else ""),
+            "Y": f"=SUMPRODUCT(E{r}:G{r},I{r}:K{r})", "Z": f"=SUMPRODUCT(E{r}:G{r},L{r}:N{r})", "AA": f"=U{r}*$U$3",
+            "AB": f"=(SUMPRODUCT(I{r}:K{r},O{r}:Q{r})+SUMPRODUCT(O{r}:Q{r},L{r}:N{r}))*{li}",
+            "AC": f"=(SUMPRODUCT(R{r}:T{r},I{r}:K{r})+SUMPRODUCT(R{r}:T{r},L{r}:N{r}))*{la}",
+            "AD": f"=W{r}*$W$3", "AE": f"=X{r}*$X$3", "AF": f"=SUM(Y{r}:AA{r})-SUM(AB{r}:AE{r})",
+            "AG": ("Lead không nhận hỗ trợ" if nos else None),
+        }
+        for col, (cl, mk) in zip("OPQRST", [(HM_TRADE, "L"), (HM_PLUS, "L"), (HM_KHBM, "L"), (HM_TRADE, "M"), (HM_PLUS, "M"), (HM_KHBM, "M")]):
+            hc = {HM_TRADE: "O", HM_PLUS: "P", HM_KHBM: "Q"}[cl] if mk == "L" else {HM_TRADE: "R", HM_PLUS: "S", HM_KHBM: "T"}[cl]
+            f[col] = f'=COUNTIFS({q}$I:$I,$B{r},{q}$H:$H,$D{r},{q}$D:$D,$C{r},{q}$J:$J,{hc}$5,{q}${mk}:${mk},"x")'
+        for col, v in f.items():
+            bl[f"{col}{r}"] = v
+    gt = 6 + n_rows
+    for c in range(1, 34):
+        bl.cell(gt, c)._style = copy.copy(st7[c])
+    bl[f"B{gt}"] = "Grand Total"
+    for col in ["E", "F", "G", "H", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF"]:
+        bl[f"{col}{gt}"] = f"=SUBTOTAL(9,{col}6:{col}{gt - 1})"
+    ck_end_ref = "'Chuyen khoan'"
+    for i, ld in enumerate(leads):
+        r = 6 + i
+        for c in range(35, 46):
+            bl.cell(r, c)._style = copy.copy(st6[c])
+        bl[f"AI{r}"] = ld
+        bl[f"AJ{r}"] = f"=SUMIF(B:B,$AI{r},AF:AF)"
+        bl[f"AK{r}"] = f"=COUNTIF({ck_end_ref}!O:O,'Bang luong'!$AI{r})"
+        bl[f"AM{r}"] = f"=SUMIF({ck_end_ref}!$O:$O,$AI{r},{ck_end_ref}!$N:$N)"
+        bl[f"AN{r}"] = f"=AJ{r}-AM{r}"
+        bl[f"AO{r}"] = f"=SUM(AM{r}:AN{r})"
+        bl[f"AP{r}"] = f"=SUMIF({ck_end_ref}!O:O,AI{r},{ck_end_ref}!N:N)"
+        bl[f"AQ{r}"] = f"=AJ{r}=AO{r}"
+        bl[f"AR{r}"] = f"=AO{r}=AP{r}"
+    rg = 6 + max(len(leads), 1)
+    for c in range(35, 46):
+        bl.cell(rg, c)._style = copy.copy(st7[c])
+    bl[f"AI{rg}"] = "Grand Total"
+    for col in ["AJ", "AK", "AL", "AM", "AN", "AO", "AP"]:
+        bl[f"{col}{rg}"] = f"=SUBTOTAL(9,{col}6:{col}{rg - 1})"
+    bl[f"AQ{rg}"], bl[f"AR{rg}"] = f"=AJ{rg}=AO{rg}", f"=AO{rg}=AP{rg}"
+    bl["AS5"] = "Sup confirm"
+    bl.freeze_panes = "E6"
+
+    # ---------- Chuyen khoan ----------
+    ck = wb["Chuyen khoan"]
+    s13 = {c: copy.copy(ck.cell(13, c)._style) for c in range(1, 20)}
+    s14 = {c: copy.copy(ck.cell(14, c)._style) for c in range(1, 20)}
+    s15 = {c: (ck.cell(15, c).value, copy.copy(ck.cell(15, c)._style)) for c in range(1, 20)}
+    s16 = {c: (ck.cell(16, c).value, copy.copy(ck.cell(16, c)._style)) for c in range(1, 20)}
+    for r in (13, 14, 15, 16):
+        for c in range(1, 20):
+            ck.cell(r, c).value = None
+    ck["E5"] = f"BẢNG LƯƠNG DỰ ÁN CELLPHONES {snap.get('label', '')}"
+    ck["E7"] = f"Team {lead}" if lead else None
+    ck["E8"], ck["E9"] = snap.get("ngay_nop") or None, snap.get("ngay_tt") or None
+    for addr, txt in (("P12", "Ghi chú"), ("Q12", "Thu nhập từ (người thực hiện theo raw)")):
+        ck[addr] = txt
+        ck[addr]._style = copy.copy(ck["O12"]._style)
+    ck.column_dimensions["P"].width, ck.column_dimensions["Q"].width = 26, 40
+    pii = pii or {}
+    notes = snap.get("replace_note", {})
+    for i, s in enumerate(staff):
+        r = 13 + i
+        for c in range(1, 18):
+            ck.cell(r, c)._style = copy.copy(s13[min(c, 19)])
+        info = pii.get(norm(s["Người nhận lương"]), {})
+        ck[f"A{r}"] = 1 if i == 0 else f"=A{r - 1}+1"
+        ck[f"B{r}"] = "CPS"
+        ck[f"C{r}"] = info.get("C")
+        ck[f"D{r}"] = s["Người nhận lương"]
+        for col in "EFGHIJKLM":
+            ck[f"{col}{r}"] = info.get(col)
+        ck[f"N{r}"] = int(s["Tổng nhận"])
+        ck[f"O{r}"] = s["Field Lead"]
+        frm = s.get("Thu nhập từ (người thực hiện theo raw)", "")
+        others = [p for p in str(frm).split(", ") if p and norm(p) != norm(s["Người nhận lương"])]
+        note = "; ".join(x for x in [("Thụ hưởng thay cho: " + ", ".join(others)) if others else "",
+                                     notes.get(norm(s["Người nhận lương"]), "")] if x)
+        ck[f"P{r}"] = note or None
+        ck[f"Q{r}"] = frm or None
+    end = 12 + max(len(staff), 1)
+    tot = end + 1
+    for c in range(1, 20):
+        ck.cell(tot, c)._style = copy.copy(s14[c])
+    ck[f"B{tot}"] = "TỔNG CỘNG"
+    ck[f"N{tot}"] = f"=SUBTOTAL(9,N13:N{end})"
+    sig = tot + 3
+    for c, (v, sty) in s15.items():
+        ck.cell(sig, c).value, ck.cell(sig, c)._style = v, sty
+    ck[f"N{sig}"] = f"=N{tot}='Bang luong'!AF{gt}"
+    for c, (v, sty) in s16.items():
+        if v is not None:  # chỉ giữ ô có tên người ký, bỏ khung / nền thừa của dòng mẫu
+            ck.cell(sig + 6, c).value, ck.cell(sig + 6, c)._style = v, sty
+    ck.freeze_panes = "E13"
+
+    # ---------- Tong hop nhan su + Chi tiet nhan su (đối chiếu) ----------
+    hs, ms = bl["Y5"], bl["Y6"]
+    th_ = wb.create_sheet("Tong hop nhan su")
+    cols = ["STT", "Người nhận lương", "Field Lead", "Số lượt"] + PAY_COMPONENTS + ["Tổng nhận", "Có trong Chuyển khoản", "Khớp",
+                                                                                   "Thu nhập từ (người thực hiện theo raw)"]
+    for j, h in enumerate(cols, 1):
+        _cp_style(th_.cell(1, j, h), hs)
+        th_.column_dimensions[openpyxl.utils.get_column_letter(j)].width = 16 if j > 3 else (6 if j == 1 else 24)
+    th_.column_dimensions[openpyxl.utils.get_column_letter(len(cols))].width = 40
+    th_.row_dimensions[1].height = 45
+    for i, s in enumerate(staff):
+        r = 2 + i
+        vals = [i + 1, s["Người nhận lương"], s["Field Lead"], s["Số lượt"]] + [int(s[c]) for c in PAY_COMPONENTS]
+        for j, v in enumerate(vals, 1):
+            _cp_style(th_.cell(r, j, v), ms)
+        # Tổng nhận = cộng các khoản (+) trừ các khoản trừ
+        th_.cell(r, 12, f"=SUM(E{r}:G{r})-SUM(H{r}:K{r})")
+        th_.cell(r, 13, f"=SUMIFS('Chuyen khoan'!$N:$N,'Chuyen khoan'!$D:$D,$B{r},'Chuyen khoan'!$O:$O,$C{r})")
+        th_.cell(r, 14, f"=L{r}=M{r}")
+        th_.cell(r, 15, s.get("Thu nhập từ (người thực hiện theo raw)", ""))
+        for j in (12, 13, 14, 15):
+            _cp_style(th_.cell(r, j), ms)
+    tr_ = 2 + len(staff)
+    _cp_style(th_.cell(tr_, 2, "TỔNG CỘNG"), hs)
+    for j in range(4, 14):
+        col = openpyxl.utils.get_column_letter(j)
+        _cp_style(th_.cell(tr_, j, f"=SUM({col}2:{col}{tr_ - 1})"), hs)
+    th_.freeze_panes = "D2"
+    th_.auto_filter.ref = f"A1:{openpyxl.utils.get_column_letter(len(cols))}{max(tr_ - 1, 2)}"
+
+    ct = wb.create_sheet("Chi tiet nhan su")
+    cols2 = ["Người nhận lương", "Field Lead", "Khoản", "Số tiền", "Người thực hiện (raw)", "Chấm", "Mã cửa hàng", "Hạng mục",
+             "Mã lượt / Tên plan", "Ghi chú"]
+    for j, h in enumerate(cols2, 1):
+        _cp_style(ct.cell(1, j, h), hs)
+        ct.column_dimensions[openpyxl.utils.get_column_letter(j)].width = [24, 20, 30, 14, 30, 9, 24, 18, 60, 30][j - 1]
+    for i, x in enumerate(sorted(lines, key=lambda z: (lead_rank(z["Field Lead"]), z["Người nhận lương"], z["Mã lượt"]))):
+        k = str(x["Mã lượt"]).split("|")
+        chm = {"L1": "Lần 1", "L2": "Lần 2"}.get(k[0], "") if len(k) == 3 else ""
+        vals = [x["Người nhận lương"], x["Field Lead"], x["Khoản"], int(x["Số tiền"]), x["Người thực hiện (raw)"], chm,
+                k[1] if len(k) == 3 else "", k[2] if len(k) == 3 else "", x["Mã lượt"], x.get("Ghi chú") or None]
+        for j, v in enumerate(vals, 1):
+            _cp_style(ct.cell(2 + i, j, v), ms)
+    ct.freeze_panes = "A2"
+    ct.auto_filter.ref = f"A1:J{1 + max(len(lines), 1)}"
+
+    hd = wb.create_sheet("Huong dan")
+    guide = [
+        "HƯỚNG DẪN ĐỐI CHIẾU BẢNG LƯƠNG",
+        f"Kỳ lương: {snap.get('label', '')} · Tính theo: {'QC đã duyệt' if cfg.get('basis') == 'qc' else 'Field đã up'} · Xuất lúc {snap.get('made', '')}",
+        "1. Sheet Data: mỗi dòng là 1 lượt tính lương (cửa hàng × đợt × hạng mục). Cột L/M ghi 'x' nếu trễ tiến độ trong / sau thời gian bổ sung, cột N số lỗi vi phạm.",
+        "2. Cột P 'Người thực hiện (theo raw)' là người có tên trong rawdata audit → người được tính thu nhập. Cột Q 'Người thụ hưởng thay thế' nếu lượt đó trả cho người khác.",
+        "3. Sheet Data tu choi: plan bị QC từ chối / yêu cầu bổ sung (mỗi plan trừ theo X3 của Bang luong). Sheet Data mat: lượt được hỗ trợ data mất (cộng theo U3).",
+        "4. Sheet Bang luong: tổng hợp theo Field Lead × Hệ thống × Tỉnh bằng công thức trên sheet Data, giống bảng lương mẫu. Khối AI:AR đối chiếu với Chuyen khoan.",
+        "5. Sheet Chuyen khoan: số tiền từng người (cột N) = phần thu nhập từ các lượt họ thực hiện (hoặc được thụ hưởng), cộng hỗ trợ Lead cho Lead, trừ các khoản lỗi.",
+        "6. Sheet Tong hop nhan su / Chi tiet nhan su: từng khoản cộng / trừ của từng người, dùng để Lead gửi Field đối chiếu.",
+        "Chia thu nhập: phí visit của một lượt chia cho người thực hiện theo số plan họ làm trong lượt; hỗ trợ Lead tính cho Lead; trừ trễ phần visit tính cho người thực hiện, phần hỗ trợ tính cho Lead.",
+        "Muốn sửa: nhập 'x' / số lỗi / người thụ hưởng thay thế trên màn hình Lương của dashboard (hoặc sửa sheet Data rồi nạp lại), rồi xuất lại file.",
+    ]
+    for i, g in enumerate(guide, 1):
+        c = hd.cell(i, 1, g)
+        c.font = openpyxl.styles.Font(name="Calibri", size=13 if i == 1 else 11, bold=(i == 1))
+    hd.column_dimensions["A"].width = 160
+    wb.move_sheet("Huong dan", offset=-(len(wb.sheetnames) - 1))
+    wb.calculation.fullCalcOnLoad = True
+    wb.active = 1
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def payroll_xlsx_cached(snap, lead=None, pii=None):
+    """Tạo file Excel một lần cho mỗi bản lương (tránh tạo lại mỗi lần màn hình chạy lại)."""
+    base = {k: v for k, v in snap.items() if k != "made"}
+    sig = hashlib.sha1((json.dumps(base, ensure_ascii=False, sort_keys=True, default=str) + f"|{lead}|{len(pii or {})}").encode()).hexdigest()
+    cache = st.session_state.setdefault("_payroll_xlsx", {})
+    if sig not in cache:
+        if len(cache) > 12:
+            cache.clear()
+        cache[sig] = payroll_workbook(snap, lead, pii)
+    return cache[sig]
+
+
+def marks_from_xlsx(data):
+    """Đọc lại đánh dấu khấu trừ từ sheet Data của file bảng lương đã xuất (cột L, M, N, O, Q, R)."""
+    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    ws = wb["Data"] if "Data" in wb.sheetnames else wb.worksheets[0]
+    rows = list(ws.iter_rows(values_only=True))
+    h = next((i for i, r in enumerate(rows) if r and "Mã cửa hàng" in [str(x).strip() for x in r if x is not None]
+              and "Hạng mục" in [str(x).strip() for x in r if x is not None]), None)
+    if h is None:
+        raise ValueError("Không thấy dòng tiêu đề có 'Mã cửa hàng' và 'Hạng mục'")
+    idx = {str(x).strip(): j for j, x in enumerate(rows[h]) if x is not None}
+
+    def g(r, name, alt=None):
+        j = idx.get(name, alt)
+        return r[j] if j is not None and j < len(r) else None
+
+    out = {}
+    for r in rows[h + 1:]:
+        code, hm, chm = g(r, "Mã cửa hàng"), g(r, "Hạng mục"), g(r, "Chấm")
+        if not code or not hm:
+            continue
+        short = "L2" if "2" in str(chm or "") else "L1"
+        key = f"{short}|{norm_code(code)}|{str(hm).strip()}"
+        x = lambda v: str(v or "").strip().lower() == "x"  # noqa: E731
+        vp = g(r, "Vi phạm")
+        out[key] = {"in": x(g(r, "Data trễ tiến độ - trong thời gian bổ sung", 11)), "after": x(g(r, "Data trễ tiến độ - sau thời gian bổ sung", 12)),
+                    "vp": int(float(vp)) if str(vp or "").strip() not in ("", "None") else 0,
+                    "mat": x(g(r, "Data mất (x)")), "ben": str(g(r, "Người thụ hưởng thay thế") or "").strip(),
+                    "note": str(g(r, "Note") or "").strip()}
+    return out
+
+
+def _clean_mark(m):
+    return {k: v for k, v in m.items() if v not in (False, 0, "", None)}
+
+
+def payroll_snapshot(sel, cfg, PD, ledger, rejects, res):
+    lab = per_label(sel)
+    try:
+        y, mth = sel.split("-")
+        label = f"THÁNG {mth}'{y}"
+    except ValueError:
+        label = lab
+    conv = lambda df: json.loads(df.drop(columns=[c for c in df.columns if c.startswith("_")], errors="ignore").to_json(orient="records", force_ascii=False))  # noqa: E731
+    rows = json.loads(res["rows"].to_json(orient="records", force_ascii=False)) if len(res["rows"]) else []
+    return {"period": sel, "label": label, "cfg": cfg, "ledger": [{**u} for u in ledger], "rejects": rejects, "rows": rows,
+            "bylead": conv(res["bylead"]), "staff": conv(res["staff"]), "lines": conv(res["lines"]),
+            "replace": PD.get("replace", {}), "replace_note": PD.get("replace_note", {}),
+            "ngay_nop": PD.get("ngay_nop", ""), "ngay_tt": PD.get("ngay_tt", ""), "made": _now_iso()}
+
+
+def _sal_header(D, now_key):
+    """Chọn / tạo kỳ lương. Trả về key kỳ đang chọn hoặc None (đang ở màn tạo kỳ mới)."""
+    opts = sorted(D, reverse=True)
+    pend = st.session_state.pop("sal_sel_pending", None)
+    top = st.columns([1.3, 1.1, 1.1])
+    sel = top[0].selectbox("Kỳ lương (theo tháng)", opts + ["➕ Tạo kỳ mới"], index=opts.index(pend) if pend in opts else 0,
+                           format_func=lambda k: k if k.startswith("➕") else per_label(k) + (" 🔒" if D[k].get("locked") else "")
+                           + (" 📢" if D[k].get("published") else ""))
+    if not sel.startswith("➕"):
+        return sel
+    nk = top[1].text_input("Tháng mới (YYYY-MM)", now_key, key="sal_new_key")
+    src = top[2].selectbox("Sao chép từ kỳ", ["(mặc định)"] + opts, format_func=lambda k: k if k.startswith("(") else per_label(k), key="sal_new_src")
+    st.caption("Kỳ mới sao chép đơn giá, phân công Lead và danh sách người thụ hưởng thay thế của kỳ nguồn; đánh dấu khấu trừ theo lượt bắt đầu trống.")
+    if st.button("Tạo kỳ lương", type="primary", key="sal_new_btn"):
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", nk.strip()):
+            st.error("Tháng phải có dạng YYYY-MM, ví dụ 2026-11.")
+        elif nk.strip() in D:
+            st.error("Kỳ này đã tồn tại.")
+        else:
+            src_ = None if src.startswith("(") else src
+            per_new(D, nk.strip(), src_)
+            if src_:
+                D[nk.strip()]["replace"] = dict(D[src_].get("replace", {}))
+                D[nk.strip()]["replace_note"] = dict(D[src_].get("replace_note", {}))
+            per_save(D)
+            st.session_state["sal_sel_pending"] = nk.strip()
+            st.rerun()
+    return None
+
+
+def _money_cols(df, cols):
+    d = df.copy()
+    for c in cols:
+        if c in d.columns:
+            d[c] = d[c].map(vnd)
+    return d
+
+
+BL_MONEY = ["Lương thực hiện", "Hỗ trợ Lead", "Hỗ trợ data mất", "Trừ trễ (trong TG)", "Trừ trễ (sau TG)", "Trừ vi phạm",
+            "Trừ từ chối/bổ sung", "Total lương"]
+
+
+def _show_snapshot(snap, lead=None, key="snap", pii=None, allow_pii=False):
+    """Hiển thị một bản lương (đã chốt / đã gửi Lead) và nút tải file theo mẫu."""
+    bylead = pd.DataFrame(snap.get("bylead", []))
+    staff = pd.DataFrame(snap.get("staff", []))
+    if lead:
+        bylead = bylead[bylead["Field Lead"] == lead] if len(bylead) else bylead
+        staff = staff[staff["Field Lead"] == lead] if len(staff) else staff
+    if bylead.empty:
+        st.info("Bản lương này chưa có dữ liệu" + (f" của team {lead}." if lead else "."))
+        return
+    tot = float(bylead["Total lương"].sum())
+    st.markdown('<div class="kpi-row compact">' + "".join([
+        kpi_card("Tổng lương" + (f" team {lead}" if lead else ""), vnd(tot) + " đ", f"{len(staff)} người nhận lương"),
+        kpi_card("Lương thực hiện", vnd(bylead["Lương thực hiện"].sum()) + " đ"),
+        kpi_card("Hỗ trợ Lead + data mất", vnd(bylead["Hỗ trợ Lead"].sum() + bylead["Hỗ trợ data mất"].sum()) + " đ"),
+        kpi_card("Các khoản trừ", vnd(bylead[["Trừ trễ (trong TG)", "Trừ trễ (sau TG)", "Trừ vi phạm", "Trừ từ chối/bổ sung"]].sum().sum()) + " đ",
+                 "trễ tiến độ, vi phạm, từ chối/bổ sung", None, bad=True)]) + "</div>", unsafe_allow_html=True)
+    show_df(_money_cols(bylead, BL_MONEY))
+    section("Người nhận lương" + (f" – team {lead}" if lead else ""), "Định dạng như sheet Chuyển khoản; chi tiết từng khoản cộng / trừ")
+    if len(staff):
+        show_df(_money_cols(staff, PAY_COMPONENTS + ["Tổng nhận"]), height=min(80 + 36 * len(staff), 520))
+    c1, c2 = st.columns(2)
+    nm = f"bang_luong_{snap.get('period', '')}" + (f"_team_{norm(lead).replace(' ', '_')}" if lead else "") + ".xlsx"
+    c1.download_button("📥 Tải bảng lương theo mẫu" + (f" – team {lead}" if lead else ""), data=payroll_xlsx_cached(snap, lead, pii if allow_pii else None),
+                       file_name=nm, mime=XLSX_MIME, key=f"dl_{key}")
+    c2.caption(f"Bản tính lúc {fmt_ts(snap.get('made', ''))}. File gồm Chuyen khoan, Bang luong, Data, Data tu choi, Data mat và 2 sheet đối chiếu nhân sự.")
+
+
 def tab_salary():
     if not IS_ADMIN:
         st.error("Chức năng lương chỉ dành cho Quản trị.")
         return
     D = per_load()
     now_key = pd.Timestamp.now(tz="Asia/Ho_Chi_Minh").strftime("%Y-%m")
-    try:  # kỳ mặc định = tháng của dữ liệu raw (ngày update mới nhất), không phải tháng của lịch
-        dts = [P["Ngày dữ liệu"].max() for P in salary_rounds().values() if "Ngày dữ liệu" in P.columns]
+    rounds = salary_rounds()
+    try:
+        dts = [P["Ngày dữ liệu"].max() for P in rounds.values() if "Ngày dữ liệu" in P.columns]
         dts = [d for d in dts if pd.notna(d)]
         if dts:
             now_key = max(dts).strftime("%Y-%m")
@@ -4644,316 +5497,334 @@ def tab_salary():
     if not D:
         per_new(D, now_key)
         per_save(D)
-    opts = sorted(D, reverse=True)
-    pend = st.session_state.pop("sal_sel_pending", None)
-    top = st.columns([1.3, 1.1, 1.1])
-    sel = top[0].selectbox("Kỳ lương (theo tháng)", opts + ["➕ Tạo kỳ mới"], index=opts.index(pend) if pend in opts else 0,
-                           format_func=lambda k: k if k.startswith("➕") else per_label(k) + (" 🔒" if D[k].get("locked") else ""))
-    if sel.startswith("➕"):
-        nk = top[1].text_input("Tháng mới (YYYY-MM)", now_key, key="sal_new_key")
-        src = top[2].selectbox("Sao chép từ kỳ", ["(mặc định)"] + opts, format_func=lambda k: k if k.startswith("(") else per_label(k), key="sal_new_src")
-        st.caption("Kỳ mới sao chép danh sách nhân sự, phân công cửa hàng và đơn giá của kỳ nguồn (số tiền chuyển khoản đặt lại 0); sau đó bạn cập nhật các thay đổi trong tháng.")
-        if st.button("Tạo kỳ lương", type="primary", key="sal_new_btn"):
-            if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", nk.strip()):
-                st.error("Tháng phải có dạng YYYY-MM, ví dụ 2026-11.")
-            elif nk.strip() in D:
-                st.error("Kỳ này đã tồn tại.")
-            else:
-                per_new(D, nk.strip(), None if src.startswith("(") else src)
-                per_save(D)
-                st.session_state["sal_sel_pending"] = nk.strip()
-                st.rerun()
+    sel = _sal_header(D, now_key)
+    if sel is None:
         return
     PD = D[sel]
-    locked = bool(PD.get("locked"))
     period = per_label(sel)
     cfg = sal_merge(PD.get("config"))
     K = lambda n: f"{n}_{sel}"  # noqa: E731
-    rounds = salary_rounds()
-    if not rounds:
-        st.info("Chưa có dữ liệu raw. Nạp file raw Lần 1 và Lần 2 ở thanh bên trái để tính lương.")
-        return
-    miss = [lb for lb in ("Lần 1", "Lần 2") if lb not in rounds]
-    if miss and not locked:
-        st.warning(f"Chưa nạp raw {', '.join(miss)}: lương chỉ tính trên dữ liệu đã nạp ({', '.join(rounds)}).")
-    rejects = salary_rejects(rounds)
-    leads_all = sorted({x for P in rounds.values() for x in P["Lead"].unique() if x} | set(PD.get("store_lead", {}).values()))
+    up_pii = st.session_state.get(K("pii"))
 
-    def tr_(x):
-        return f"{x / 1e6:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " tr"
-
-    if locked:
-        res = PD.get("result") or {}
-        st.success(f"🔒 {period} đã chốt lúc {fmt_ts(PD.get('locked_at', ''))}. Số liệu dưới đây là bản chốt, không đổi khi raw cập nhật.")
-        bylead = pd.DataFrame(res.get("bylead", []))
-        rows = pd.DataFrame(res.get("rows", []))
-        upay = pd.DataFrame(res.get("units", []))
-        ros = pd.DataFrame(res.get("roster", []), columns=ROSTER_COLS)
-        cfg = sal_merge(res.get("cfg") or PD.get("config"))
-        if bylead.empty:
-            st.warning("Bản chốt không có dữ liệu.")
+    if PD.get("locked"):
+        snap = PD.get("result") or {}
+        st.success(f"🔒 {period} đã chốt lúc {fmt_ts(PD.get('locked_at', ''))}. Số liệu là bản chốt, không đổi khi raw cập nhật"
+                   + (" · đã gửi Lead đối chiếu." if PD.get("published") else "."))
+        if snap.get("ledger") is not None and "lines" in snap:
+            _show_snapshot(snap, key=K("locked"), pii=up_pii, allow_pii=True)
+            lead_pick = st.selectbox("Tải file theo team", ["—"] + sorted({x["Field Lead"] for x in snap["bylead"]}, key=lead_rank), key=K("lk_team"))
+            if lead_pick != "—":
+                st.download_button(f"📥 File team {lead_pick}", data=payroll_xlsx_cached(snap, lead_pick), file_name=f"bang_luong_{sel}_team.xlsx",
+                                   mime=XLSX_MIME, key=K("lk_team_dl"))
         else:
-            tot = float(bylead["TỔNG LƯƠNG"].sum())
-            st.markdown('<div class="kpi-row compact">' + "".join([kpi_card("Tổng lương", tr_(tot), vnd(tot) + " đ"),
-                        kpi_card("Lương thực hiện", tr_(bylead["Lương thực hiện"].sum()), vnd(bylead["Lương thực hiện"].sum()) + " đ"),
-                        kpi_card("Hỗ trợ Lead", tr_(bylead["Hỗ trợ Lead"].sum()), vnd(bylead["Hỗ trợ Lead"].sum()) + " đ")]) + "</div>", unsafe_allow_html=True)
-            d_ = bylead.copy()
-            for c in ["Lương thực hiện", "Hỗ trợ Lead", "Trừ admin hỗ trợ up hình", "Trừ từ chối/bổ sung", "TỔNG LƯƠNG"]:
-                d_[c] = d_[c].map(vnd)
-            if not cfg.get("campus_on", True) and "Campus" in d_.columns:
-                d_ = d_.drop(columns="Campus")
-            show_df(d_)
-            if not ros.empty:
-                show_df(ros, height=260)
-            st.download_button("📥 Xuất Excel kỳ đã chốt", data=salary_excel(period, rows, bylead, upay, ros, cfg, pd.DataFrame(res.get("qc", []))),
-                               file_name=f"bang_luong_{sel}_da_chot.xlsx", mime=XLSX_MIME, key=K("sal_dl_locked"))
+            st.info("Kỳ này được chốt bằng phiên bản cũ của app (chưa có dữ liệu theo lượt). Mở khóa và chốt lại để có file theo mẫu mới.")
         if st.button("🔓 Mở khóa kỳ để chỉnh sửa", key=K("sal_unlock")):
             PD["locked"] = False
             per_save(D)
             st.rerun()
         return
+    if not rounds:
+        st.info("Chưa có dữ liệu raw. Nạp file raw Lần 1 và Lần 2 ở thanh bên trái để tính lương.")
+        return
+    miss = [lb for lb in ("Lần 1", "Lần 2") if lb not in rounds]
+    if miss:
+        st.warning(f"Chưa nạp raw {', '.join(miss)}: lương chỉ tính trên dữ liệu đã nạp ({', '.join(rounds)}).")
 
-    bchoice = st.radio("Tính lương theo", ["QC đã duyệt (chuẩn)", "Field đã up (gồm cả plan chờ QC, để dự kiến)"], horizontal=True,
+    b1, b2 = st.columns([2, 2])
+    bchoice = b1.radio("Tính lương theo", ["QC đã duyệt (chuẩn)", "Field đã up (dự kiến, gồm plan chờ QC)"], horizontal=True,
                        index=0 if cfg.get("basis", "qc") == "qc" else 1, key=K("sal_basis"))
     cfg["basis"], cfg["period"] = ("qc" if bchoice.startswith("QC") else "up"), period
-    camp_on = st.checkbox("Kỳ này có CAMPUS (chỉ tháng có cơ sở CAMPUS; từ 12/2026 mặc định tắt)", bool(cfg.get("campus_on", True)), key=K("sal_campus_on"))
+    camp_on = b2.checkbox("Kỳ này có CAMPUS", bool(cfg.get("campus_on", True)), key=K("sal_campus_on"))
     cfg["campus_on"] = camp_on
-    if bool((PD.get("config") or {}).get("campus_on", True)) != camp_on:  # lưu ngay lựa chọn này cho kỳ
+    if bool((PD.get("config") or {}).get("campus_on", True)) != camp_on:
         PD.setdefault("config", {})["campus_on"] = camp_on
         per_save(D)
-    if not camp_on:
-        st.caption("Kỳ này không có CAMPUS: bảng lương không tính CAMPUS và chi phí QC Campus.")
+    leads_all = sorted({x for P in rounds.values() for x in P["Lead"].unique() if x} | set(PD.get("store_lead", {}).values()), key=lead_rank)
 
-    with st.expander("⚙️ Cơ chế và đơn giá của kỳ này (theo bảng lương Field Lead)", expanded=False):
-        st.caption("Mặc định theo bảng lương tháng 4/2026. Mỗi kỳ có bộ đơn giá riêng: sửa rồi bấm Lưu cơ chế.")
+    with st.expander("⚙️ Cơ chế và đơn giá của kỳ (theo bảng lương Field Lead tháng 10/2026)", expanded=False):
         a = st.columns(4)
-        cfg["trade_hi"] = a[0].number_input("Visit Trade – Hà Nội/HCM/Bình Dương", 0, 5_000_000, int(cfg["trade_hi"]), 10_000, key=K("sal_trade_hi"))
-        cfg["trade_lo"] = a[1].number_input("Visit Trade – tỉnh khác", 0, 5_000_000, int(cfg["trade_lo"]), 10_000, key=K("sal_trade_lo"))
-        cfg["plus_cps"] = a[2].number_input("Visit Plus – CPS", 0, 5_000_000, int(cfg["plus_cps"]), 5_000, key=K("sal_plus_cps"))
-        cfg["plus_dtv"] = a[3].number_input("Visit Plus – DTV", 0, 5_000_000, int(cfg["plus_dtv"]), 5_000, key=K("sal_plus_dtv"))
+        cfg["trade_hi"] = a[0].number_input("Visit Trade – HN/HCM/BD", 0, 5_000_000, int(cfg["trade_hi"]), 10_000, key=K("c1"))
+        cfg["trade_lo"] = a[1].number_input("Visit Trade – tỉnh khác", 0, 5_000_000, int(cfg["trade_lo"]), 10_000, key=K("c2"))
+        cfg["plus_cps"] = a[2].number_input("Visit Plus – CPS", 0, 5_000_000, int(cfg["plus_cps"]), 5_000, key=K("c3"))
+        cfg["plus_dtv"] = a[3].number_input("Visit Plus – DTV", 0, 5_000_000, int(cfg["plus_dtv"]), 5_000, key=K("c4"))
         b = st.columns(4)
-        cfg["myst"] = b[0].number_input("Visit Khách hàng bí mật", 0, 5_000_000, int(cfg["myst"]), 10_000, key=K("sal_myst"))
-        cfg["photo"] = b[1].number_input("Trừ admin hỗ trợ up hình (mỗi mục)", 0, 1_000_000, int(cfg["photo"]), 5_000, key=K("sal_photo"))
-        cfg["reject"] = b[2].number_input("Trừ từ chối/bổ sung (mỗi plan)", 0, 1_000_000, int(cfg["reject"]), 5_000, key=K("sal_reject"))
-        if camp_on:
-            cfg["campus"] = b[3].number_input("CAMPUS (mỗi cơ sở hoàn thành)", 0, 10_000_000, int(cfg["campus"]), 50_000, key=K("sal_campus"))
-        d = st.columns(4)
-        cfg["sup_trade"] = d[0].number_input("Hỗ trợ Lead – Trade", 0, 1_000_000, int(cfg["sup_trade"]), 5_000, key=K("sal_sup_trade"))
-        cfg["sup_plus_cps"] = d[1].number_input("Hỗ trợ Lead – Plus CPS", 0, 1_000_000, int(cfg["sup_plus_cps"]), 1_000, key=K("sal_sup_pc"))
-        cfg["sup_plus_dtv"] = d[2].number_input("Hỗ trợ Lead – Plus DTV", 0, 1_000_000, int(cfg["sup_plus_dtv"]), 1_000, key=K("sal_sup_pd"))
-        cfg["sup_myst"] = d[3].number_input("Hỗ trợ Lead – Mystery", 0, 1_000_000, int(cfg["sup_myst"]), 5_000, key=K("sal_sup_my"))
-        if camp_on:
-            e_ = st.columns(2)
-            cfg["sup_campus"] = e_[0].number_input("Hỗ trợ Lead – CAMPUS (mỗi cơ sở)", 0, 1_000_000, int(cfg["sup_campus"]), 5_000, key=K("sal_sup_camp"))
-            cfg["qc_campus"] = e_[1].number_input("QC Campus (mỗi cơ sở, chi phí QC riêng)", 0, 1_000_000, int(cfg["qc_campus"]), 5_000, key=K("sal_qc_camp"))
-        cfg["no_support_leads"] = st.multiselect("Lead không nhận hỗ trợ Lead", leads_all,
-                                                 default=[x for x in cfg["no_support_leads"] if x in leads_all], key=K("sal_nosup"))
-        st.markdown("**Lượt tính lương mỗi cửa hàng theo đợt** (mỗi ô là 1 lượt khi cửa hàng hoàn thành hạng mục đó trong đợt)")
-        cats = [("Trade", "Trade Audit CPS (đủ hạng mục)"), ("DTV", "Điện thoại vui (Trade DTV)"), ("Plus", "Trade Audit Plus (đủ số bài tối thiểu)"),
-                ("Mystery", "Khách hàng bí mật")] + ([("Campus", "CAMPUS (cơ sở hoàn thành)")] if camp_on else [])
+        cfg["myst"] = b[0].number_input("Khách hàng bí mật (CPS)", 0, 5_000_000, int(cfg["myst"]), 10_000, key=K("c5"))
+        cfg["campus"] = b[1].number_input("CAMPUS (mỗi cơ sở)", 0, 10_000_000, int(cfg["campus"]), 50_000, key=K("c6"))
+        cfg["data_mat"] = b[2].number_input("Hỗ trợ data mất (+ mỗi lượt)", 0, 1_000_000, int(cfg["data_mat"]), 5_000, key=K("c7"))
+        cfg["reject"] = b[3].number_input("Trừ từ chối/bổ sung (mỗi plan)", 0, 1_000_000, int(cfg["reject"]), 5_000, key=K("c8"))
+        c = st.columns(4)
+        cfg["sup_trade"] = c[0].number_input("Hỗ trợ Lead – Trade", 0, 1_000_000, int(cfg["sup_trade"]), 5_000, key=K("c9"))
+        cfg["sup_plus_cps"] = c[1].number_input("Hỗ trợ Lead – Plus CPS", 0, 1_000_000, int(cfg["sup_plus_cps"]), 1_000, key=K("c10"))
+        cfg["sup_plus_dtv"] = c[2].number_input("Hỗ trợ Lead – Plus DTV", 0, 1_000_000, int(cfg["sup_plus_dtv"]), 1_000, key=K("c11"))
+        cfg["sup_myst"] = c[3].number_input("Hỗ trợ Lead – KHBM", 0, 1_000_000, int(cfg["sup_myst"]), 5_000, key=K("c12"))
+        e = st.columns(4)
+        cfg["vipham"] = e[0].number_input("Trừ vi phạm (mỗi lỗi)", 0, 5_000_000, int(cfg["vipham"]), 5_000, key=K("c13"))
+        cfg["late_in"] = e[1].number_input("Trễ trong TG bổ sung (% phí)", 0, 100, int(round(float(cfg["late_in"]) * 100)), 5, key=K("c14")) / 100
+        cfg["late_after"] = e[2].number_input("Trễ sau TG bổ sung (% phí)", 0, 100, int(round(float(cfg["late_after"]) * 100)), 5, key=K("c15")) / 100
+        cfg["qc_campus"] = e[3].number_input("QC Campus (chi phí QC riêng)", 0, 1_000_000, int(cfg["qc_campus"]), 5_000, key=K("c16"))
+        cfg["no_support_leads"] = st.multiselect("Lead không nhận hỗ trợ Lead", leads_all, default=[x for x in cfg["no_support_leads"] if x in leads_all], key=K("c17"))
+        st.markdown("**Lượt tính lương theo đợt** (bật = cửa hàng hoàn thành hạng mục đó trong đợt được tính 1 lượt)")
+        cats = [("Trade", "Trade Audit CPS"), ("DTV", "Trade Audit DTV"), ("Plus", "Trade Audit Plus"), ("Mystery", "Khách hàng bí mật")] + \
+               ([("Campus", "CAMPUS")] if camp_on else [])
         mt = st.columns(len(cats))
         for col_, (k, lab) in zip(mt, cats):
             with col_:
                 st.caption(lab)
-                cfg["count"][k]["L1"] = st.checkbox("Lần 1", bool(cfg["count"][k]["L1"]), key=K(f"sal_c_{k}_1"))
-                cfg["count"][k]["L2"] = st.checkbox("Lần 2", bool(cfg["count"][k]["L2"]), key=K(f"sal_c_{k}_2"))
-        st.markdown("**Theo từng Lead:** số mục Admin hỗ trợ up hình (trừ lương) và số plan từ chối/bổ sung (mặc định tự động từ hệ thống, sửa tay nếu cần)")
-        for ld in leads_all:
-            x1, x2 = st.columns(2)
-            cfg["photo_counts"][ld] = x1.number_input(f"{ld} – mục admin hỗ trợ up hình", 0, 100_000, int(cfg["photo_counts"].get(ld, 0) or 0), 1, key=K(f"sal_ph_{ld}"))
-            auto = int(rejects.get(ld, 0))
-            v = x2.number_input(f"{ld} – plan từ chối/bổ sung (tự động: {auto})", 0, 100_000, int(cfg["reject_override"].get(ld, auto) or 0), 1, key=K(f"sal_rj_{ld}"))
-            if v != auto:
-                cfg["reject_override"][ld] = int(v)
-            else:
-                cfg["reject_override"].pop(ld, None)
+                cfg["count"][k]["L1"] = st.checkbox("Lần 1", bool(cfg["count"][k]["L1"]), key=K(f"cc_{k}_1"))
+                cfg["count"][k]["L2"] = st.checkbox("Lần 2", bool(cfg["count"][k]["L2"]), key=K(f"cc_{k}_2"))
         if st.button("💾 Lưu cơ chế của kỳ", key=K("sal_save"), type="primary"):
             PD["config"] = cfg
             per_save(D)
             st.success(f"Đã lưu cơ chế {period}.")
 
-    units = salary_store_units(rounds, cfg)
-    units["Lead gốc"] = units["Lead"]
-    sl, ss = PD.get("store_lead", {}), PD.get("staff_store", {})
-    units["Lead"] = units["store"].map(sl).fillna(units["Lead"])
-    units["Nhân sự phụ trách"] = units["store"].map(ss).fillna("")
-    upay = salary_store_pay(units, cfg)
-    rows = salary_rows(upay, cfg)
-    if rows.empty:
-        st.info("Chưa có lượt nào đủ điều kiện tính lương theo cơ chế hiện tại (cần cửa hàng hoàn thành). Thử chọn 'Field đã up' để xem dự kiến.")
+    ledger = payroll_ledger(rounds, cfg, PD)
+    rejects = payroll_rejects(rounds, PD)
+    if not ledger and not rejects:
+        st.info("Chưa có lượt nào đủ điều kiện tính lương (cửa hàng cần hoàn thành hạng mục). Thử chọn 'Field đã up' để xem dự kiến.")
         return
-    bylead = salary_by_lead(rows, rejects, cfg)
-    cfg_up = {**cfg, "basis": "up"} if cfg["basis"] == "qc" else cfg
-    u_up = salary_store_units(rounds, cfg_up)
-    u_up["Lead"] = u_up["store"].map(sl).fillna(u_up["Lead"])
-    total_up = float(salary_by_lead(salary_rows(u_up, cfg_up), rejects, cfg_up)["TỔNG LƯƠNG"].sum())
-    tot_now = float(bylead["TỔNG LƯƠNG"].sum())
-    cards = [kpi_card("Tổng lương", tr_(tot_now), vnd(tot_now) + " đ"),
-             kpi_card("Lương thực hiện", tr_(bylead["Lương thực hiện"].sum()), vnd(bylead["Lương thực hiện"].sum()) + " đ"),
-             kpi_card("Hỗ trợ Lead", tr_(bylead["Hỗ trợ Lead"].sum()), vnd(bylead["Hỗ trợ Lead"].sum()) + " đ"),
-             kpi_card("Trừ up hình + từ chối", tr_(bylead["Trừ admin hỗ trợ up hình"].sum() + bylead["Trừ từ chối/bổ sung"].sum()),
-                      vnd(bylead["Trừ admin hỗ trợ up hình"].sum() + bylead["Trừ từ chối/bổ sung"].sum()) + " đ", None, bad=True),
-             kpi_card("Nếu tính cả plan chờ QC", tr_(total_up), (f"+{vnd(total_up - tot_now)} đ so với hiện tại" if cfg["basis"] == "qc" else "đang tính theo Field đã up"))]
-    st.markdown('<div class="kpi-row compact">' + "".join(cards) + "</div>", unsafe_allow_html=True)
-    st.caption(f"{period} · tính theo **{'QC đã duyệt' if cfg['basis'] == 'qc' else 'Field đã up'}** · "
-               "Lương Lead = Lương thực hiện + Hỗ trợ Lead − Admin hỗ trợ up hình − Từ chối/bổ sung.")
+    res = payroll_compute(ledger, rejects, cfg, PD)
+    bylead, staff, R = res["bylead"], res["staff"], res["rows"]
+    tot_now = float(bylead["Total lương"].sum())
+    ded = float(bylead[["Trừ trễ (trong TG)", "Trừ trễ (sau TG)", "Trừ vi phạm", "Trừ từ chối/bổ sung"]].sum().sum())
+    st.markdown('<div class="kpi-row compact">' + "".join([
+        kpi_card("Tổng lương", vnd(tot_now) + " đ", f"{period} · {'QC đã duyệt' if cfg['basis'] == 'qc' else 'Field đã up'}"),
+        kpi_card("Lương thực hiện", vnd(bylead["Lương thực hiện"].sum()) + " đ", f"{len(ledger)} lượt tính lương"),
+        kpi_card("Hỗ trợ Lead + data mất", vnd(bylead["Hỗ trợ Lead"].sum() + bylead["Hỗ trợ data mất"].sum()) + " đ"),
+        kpi_card("Các khoản trừ", vnd(ded) + " đ", f"{len(rejects)} plan từ chối/bổ sung", None, bad=True),
+        kpi_card("Người nhận lương", len(staff), "theo tên trong raw audit")]) + "</div>", unsafe_allow_html=True)
 
-    section("Lương theo Field Lead", "Mỗi Lead = tổng các dòng Hệ thống × Tỉnh của Lead đó, theo phân công cửa hàng của kỳ này")
-    roster = pd.DataFrame(PD.get("roster", []), columns=ROSTER_COLS)
-    roster = _clean_roster(roster) if len(roster) else roster.astype({"Số tiền chuyển khoản": int})
-    mem = roster.groupby("Field Lead")["Họ tên"].agg(list).to_dict() if not roster.empty else {}
-    bl = bylead.copy()
-    bl["Nhân sự trong team"] = bl["Lead"].map(lambda l: len(mem.get(l, [])))
-    disp = bl.copy()
-    for c in ["Lương thực hiện", "Hỗ trợ Lead", "Trừ admin hỗ trợ up hình", "Trừ từ chối/bổ sung", "TỔNG LƯƠNG"]:
-        disp[c] = disp[c].map(vnd)
-    cols_bl = ["Lead", "Tên trong bảng lương", "Số cửa hàng được tính", "Trade Audit", "Trade Audit Plus", "Khách hàng bí mật"] + (["Campus"] if camp_on else []) + \
-              ["Lương thực hiện", "Hỗ trợ Lead", "Plan từ chối/bổ sung", "Trừ từ chối/bổ sung", "Số mục admin hỗ trợ up hình", "Trừ admin hỗ trợ up hình", "TỔNG LƯƠNG",
-               "Nhân sự trong team"]
-    show_df(disp[cols_bl])
-    fig = px.bar(bylead, x="Lead", y=["Lương thực hiện", "Hỗ trợ Lead"], barmode="stack", title="Cấu phần lương theo Lead (đ)", text_auto=".3s",
-                 color_discrete_sequence=["#d70018", "#7a5af8"])
-    show_chart(fig)
+    t1, t2, t3, t4, t5 = st.tabs(["📊 Bảng lương Lead", "🧾 Khấu trừ theo lượt (Data)", "👥 Nhân sự & chuyển khoản",
+                                  "🏬 Phân công Lead", "📥 Xuất file · gửi Lead · chốt kỳ"])
+    with t1:
+        st.caption("Lương Lead = Lương thực hiện + Hỗ trợ Lead + Hỗ trợ data mất − Trừ trễ tiến độ (trong / sau thời gian) − Trừ vi phạm − Trừ từ chối/bổ sung.")
+        show_df(_money_cols(bylead, BL_MONEY))
+        fig = px.bar(bylead, x="Field Lead", y=["Lương thực hiện", "Hỗ trợ Lead", "Hỗ trợ data mất"], barmode="stack", text_auto=".3s",
+                     title="Cấu phần lương theo Lead (đ)", color_discrete_sequence=["#d70018", "#7a5af8", "#06aed4"])
+        show_chart(fig)
+        section("Chi tiết theo Hệ thống × Tỉnh", "Giống sheet 'Bang luong' của file mẫu")
+        if len(R):
+            show_df(_money_cols(R.drop(columns=[c for c in R.columns if c.startswith("_")]), BL_MONEY), height=360)
+        qc_df = salary_qc_campus(rounds, cfg)
+        if not qc_df.empty:
+            section("Chi phí QC Campus (riêng, không cộng vào lương Lead)")
+            show_df(_money_cols(qc_df, ["Chi phí QC Campus"]), height=180)
 
-    section("Chi tiết theo Hệ thống × Tỉnh", "Giống sheet 'Bang luong' của bảng lương")
-    rd = rows.copy()
-    for c in ["Cost visit Trade", "Cost visit Plus", "Cost visit Mystery", "Cost Campus", "Lương thực hiện", "Hỗ trợ Lead"]:
-        rd[c] = rd[c].map(vnd)
-    if not camp_on:
-        rd = rd.drop(columns=[c for c in ("Campus", "Cost Campus") if c in rd.columns])
-    show_df(rd, height=300)
-    qc_df = salary_qc_campus(rounds, cfg)
-    if not qc_df.empty:
-        section("Chi phí QC Campus (riêng, không cộng vào lương Lead)", f"{vnd(cfg['qc_campus'])} đ / cơ sở CAMPUS đã QC xong, chia cho QC viên theo số plan đã duyệt")
-        qd = qc_df.copy()
-        qd["Chi phí QC Campus"] = qd["Chi phí QC Campus"].map(vnd)
-        show_df(qd, height=180)
-        st.caption(f"Tổng chi phí QC Campus: **{vnd(qc_df['Chi phí QC Campus'].sum())} đ**")
-
-    section("Phân công cửa hàng theo kỳ", "Cập nhật hằng tháng: cửa hàng thuộc Lead nào và do nhân sự nào phụ trách. Có hiệu lực cho kỳ này.")
-    st.caption(f"Kỳ này có {len(sl)} cửa hàng đổi Lead và {len(ss)} cửa hàng đã gán nhân sự phụ trách (so với danh sách cửa hàng gốc).")
-    f1, f2, f3 = st.columns([1, 1, 2])
-    flt_lead = f1.selectbox("Lọc theo Lead (kỳ này)", ["Tất cả"] + leads_all, key=K("sal_as_lead"))
-    flt_prov = f2.selectbox("Lọc theo tỉnh nhóm", ["Tất cả", "Hà Nội", "Hồ Chí Minh", "Bình Dương", "Others"], key=K("sal_as_prov"))
-    flt_q = f3.text_input("🔎 Mã cửa hàng (dán nhiều mã được)", key=K("sal_as_q"))
-    au = upay if flt_lead == "Tất cả" else upay[upay["Lead"] == flt_lead]
-    au = au if flt_prov == "Tất cả" else au[au["Province"] == flt_prov]
-    au = token_filter(au, ["store"], flt_q)
-    members = sorted(set(roster["Họ tên"])) if not roster.empty else []
-    view = pd.DataFrame({"Mã cửa hàng": au["store"], "Hệ thống": au["Hệ thống"], "Tỉnh (nhóm)": au["Province"], "Lead (kỳ này)": au["Lead"],
-                         "Lead gốc": au["Lead gốc"], "Nhân sự phụ trách": au["Nhân sự phụ trách"], "Lượt tính lương": au["Lượt"],
-                         "Lương cửa hàng": au["Lương cửa hàng"].map(vnd)})
-    show_df(view, height=260)
-    p1, p2 = st.columns(2)
-    pick = p1.multiselect(f"Chọn cửa hàng ({len(au)} đang lọc)", au["store"].tolist(), key=K("sal_as_pick"))
-    tl = p2.selectbox("Gán về Lead", ["— giữ nguyên —"] + leads_all, key=K("sal_as_tl"))
-    tm = p2.selectbox("Gán nhân sự phụ trách", ["— giữ nguyên —", "(bỏ phân công)"] + members, key=K("sal_as_tm"))
-    if st.button(f"➡️ Áp dụng cho {len(pick)} cửa hàng", disabled=not pick or (tl.startswith("—") and tm.startswith("—")), type="primary", key=K("sal_as_btn")):
-        for s_ in pick:
-            if not tl.startswith("—"):
-                PD.setdefault("store_lead", {})[s_] = tl
-            if tm == "(bỏ phân công)":
-                PD.setdefault("staff_store", {}).pop(s_, None)
-            elif not tm.startswith("—"):
-                PD.setdefault("staff_store", {})[s_] = tm
-        per_save(D)
-        st.rerun()
-    cu1, cu2 = st.columns([1, 1])
-    tmpl = pd.DataFrame({"Mã cửa hàng": upay["store"], "Lead": upay["Lead"], "Nhân sự phụ trách": upay["Nhân sự phụ trách"]})
-    cu1.download_button("📥 Tải file phân công của kỳ (Excel) để cập nhật offline", data=to_excel_multi({"Phan cong": tmpl}),
-                        file_name=f"phan_cong_{sel}.xlsx", mime=XLSX_MIME, key=K("sal_as_dl"))
-    upa = cu2.file_uploader("Nạp file phân công (Excel/CSV: Mã cửa hàng, Lead, Nhân sự phụ trách)", type=["xlsx", "csv"], key=K("sal_as_up"))
-    if upa is not None and st.session_state.get(K("_as_done")) != (upa.name, upa.size):
-        try:
-            pa = parse_assign_file(upa.name, upa.getvalue())
-            known = set(upay["store"])
-            n_new = 0
-            for _, r_ in pa.iterrows():
-                if r_["store"] not in known:
-                    continue
-                if r_["lead"]:
-                    PD.setdefault("store_lead", {})[r_["store"]] = r_["lead"]
-                if r_["staff"]:
-                    PD.setdefault("staff_store", {})[r_["store"]] = r_["staff"]
-                n_new += 1
+    with t2:
+        st.caption("Mỗi dòng là một lượt tính lương (cửa hàng × đợt × hạng mục), giống sheet Data của bảng lương. "
+                   "Đánh dấu trễ tiến độ, số lỗi vi phạm, data mất, hoặc nhập người thụ hưởng thay thế cho riêng lượt đó rồi bấm Lưu.")
+        LD = pd.DataFrame(ledger)
+        f1, f2, f3, f4 = st.columns([1.2, 1, 1.2, 2])
+        fl = f1.selectbox("Field Lead", ["Tất cả"] + sorted(LD["Field Lead"].unique(), key=lead_rank), key=K("lg_lead"))
+        fc = f2.selectbox("Chấm", ["Tất cả", "Lần 1", "Lần 2"], key=K("lg_ch"))
+        fh = f3.selectbox("Hạng mục", ["Tất cả"] + HM_LIST, key=K("lg_hm"))
+        fq = f4.text_input("🔎 Mã cửa hàng / người thực hiện (dán nhiều mã được)", key=K("lg_q"))
+        only = st.checkbox("Chỉ hiện lượt đã có đánh dấu", key=K("lg_only"))
+        v = LD
+        if fl != "Tất cả":
+            v = v[v["Field Lead"] == fl]
+        if fc != "Tất cả":
+            v = v[v["Chấm"] == fc]
+        if fh != "Tất cả":
+            v = v[v["Hạng mục"] == fh]
+        v = token_filter(v, ["Mã cửa hàng", "Người thực hiện"], fq)
+        if only:
+            v = v[v["Trễ trong TG"] | v["Trễ sau TG"] | (v["Vi phạm"] > 0) | v["Data mất"] | v["Người thụ hưởng thay thế"].ne("") | v["Note"].ne("")]
+        st.caption(f"{len(v)} / {len(LD)} lượt đang hiển thị")
+        cols = ["key", "Chấm", "Mã cửa hàng", "Hạng mục", "Hệ thống", "Province", "Field Lead", "Ngày thực hiện", "Người thực hiện",
+                "Trễ trong TG", "Trễ sau TG", "Vi phạm", "Data mất", "Người thụ hưởng thay thế", "Note"]
+        ed = editor(v[cols].reset_index(drop=True), height=420, key=K(f"lg_ed_{abs(hash(tuple(v['key']))) % 10**8}"),
+                    disabled=cols[:9], column_config={
+                        "key": None, "Trễ trong TG": st.column_config.CheckboxColumn(f"Trễ trong TG (−{cfg['late_in']:.0%})"),
+                        "Trễ sau TG": st.column_config.CheckboxColumn(f"Trễ sau TG (−{cfg['late_after']:.0%})"),
+                        "Vi phạm": st.column_config.NumberColumn("Vi phạm (số lỗi)", min_value=0, step=1),
+                        "Data mất": st.column_config.CheckboxColumn(f"Data mất (+{vnd(cfg['data_mat'])})"),
+                        "Người thụ hưởng thay thế": st.column_config.TextColumn("Người thụ hưởng thay thế (lượt này)")})
+        if st.button(f"💾 Lưu đánh dấu ({len(ed)} lượt đang hiển thị)", type="primary", key=K("lg_save")):
+            mk = PD.setdefault("marks", {})
+            for _, r in ed.iterrows():
+                m = _clean_mark({"in": bool(r["Trễ trong TG"]), "after": bool(r["Trễ sau TG"]), "vp": int(r["Vi phạm"] or 0),
+                                 "mat": bool(r["Data mất"]), "ben": str(r["Người thụ hưởng thay thế"] or "").strip(),
+                                 "note": str(r["Note"] or "").strip()})
+                if m:
+                    mk[r["key"]] = m
+                else:
+                    mk.pop(r["key"], None)
             per_save(D)
-            st.session_state[K("_as_done")] = (upa.name, upa.size)
-            st.success(f"Đã cập nhật phân công cho {n_new} cửa hàng ({len(pa) - n_new} mã không có trong dữ liệu đã bỏ qua).")
+            st.success("Đã lưu đánh dấu khấu trừ của kỳ.")
             st.rerun()
-        except Exception as e:  # noqa: BLE001
-            st.error(f"Không đọc được file: {e}")
+        u1, u2 = st.columns(2)
+        upm = u1.file_uploader("Nạp đánh dấu từ file bảng lương đã xuất (sheet Data, cột L/M/N/O/Q/R)", type=["xlsx"], key=K("lg_up"))
+        if upm is not None and st.session_state.get(K("_lg_done")) != (upm.name, upm.size):
+            try:
+                got = marks_from_xlsx(upm.getvalue())
+                keys = {u["key"] for u in ledger}
+                mk = PD.setdefault("marks", {})
+                n = 0
+                for k_, m in got.items():
+                    if k_ in keys:
+                        m = _clean_mark(m)
+                        if m:
+                            mk[k_] = m
+                        else:
+                            mk.pop(k_, None)
+                        n += 1
+                per_save(D)
+                st.session_state[K("_lg_done")] = (upm.name, upm.size)
+                st.success(f"Đã cập nhật đánh dấu cho {n} lượt ({len(got) - n} dòng không khớp lượt của kỳ này).")
+                st.rerun()
+            except Exception as ex:  # noqa: BLE001
+                st.error(f"Không đọc được file: {ex}")
+        u2.caption("Cách nhanh: tải file bảng lương ở tab Xuất file, điền 'x' vào cột L/M, số lỗi cột N, người thụ hưởng cột Q, "
+                   "data mất cột R trên sheet Data, rồi nạp lại file vào đây.")
+        section("Plan bị từ chối / yêu cầu bổ sung (sheet Data tu choi)", f"Mỗi plan trừ {vnd(cfg['reject'])} đ cho người thực hiện plan đó")
+        rj = pd.DataFrame(rejects)
+        if rj.empty:
+            st.success("Không có plan nào bị từ chối trong kỳ.")
+        else:
+            show_df(rj, height=300, column_config={"Lý do (QC note)": st.column_config.TextColumn(width="large")})
+        with st.expander("Điều chỉnh số plan từ chối theo Lead (nhập tay, nếu khác hệ thống)"):
+            cnt_auto = rj.groupby("Field Lead").size().to_dict() if len(rj) else {}
+            for ld in leads_all:
+                auto = int(cnt_auto.get(ld, 0))
+                v_ = st.number_input(f"{ld} (hệ thống: {auto})", 0, 100_000, int(cfg["reject_override"].get(ld, auto) or 0), 1, key=K(f"rj_{ld}"))
+                if v_ != auto:
+                    cfg["reject_override"][ld] = int(v_)
+                else:
+                    cfg["reject_override"].pop(ld, None)
+            if st.button("💾 Lưu điều chỉnh", key=K("rj_save")):
+                PD["config"] = cfg
+                per_save(D)
+                st.rerun()
 
-    section("Nhân sự theo từng team Lead và chuyển khoản", "Danh sách nhân sự của kỳ này (thay đổi theo tháng); nhân sự gắn với cửa hàng họ phụ trách")
-    upx = st.file_uploader("Nạp danh sách nhân sự từ file bảng lương (.xlsx, sheet 'Chuyen khoan')", type=["xlsx"], key=K("sal_roster_up"))
-    if upx is not None and st.session_state.get(K("_roster_done")) != (upx.name, upx.size):
-        try:
-            new_r = roster_from_xlsx(upx.getvalue())
-            PD["roster"] = new_r.to_dict("records")
+    with t3:
+        st.caption("Ai có tên trong raw audit thì được tính thu nhập. Nếu một người được người khác nhận thay, nhập tên vào cột "
+                   "'Người thụ hưởng thay thế': toàn bộ thu nhập của người đó trong kỳ chuyển sang người thụ hưởng. "
+                   "Muốn chuyển riêng từng lượt thì dùng tab Khấu trừ theo lượt.")
+        raw = payroll_compute([{**u, "Người thụ hưởng thay thế": ""} for u in ledger], rejects, cfg, {})["staff"]
+        rep, rnote = PD.get("replace", {}), PD.get("replace_note", {})
+        tl = st.selectbox("Team", ["Tất cả"] + sorted(raw["Field Lead"].unique(), key=lead_rank) if len(raw) else ["Tất cả"], key=K("rp_team"))
+        rv = raw if tl == "Tất cả" else raw[raw["Field Lead"] == tl]
+        tb = pd.DataFrame({"STT": range(1, len(rv) + 1), "Tên dự án": "CPS", "Họ tên (theo raw)": rv["Người nhận lương"].values,
+                           "Field Lead": rv["Field Lead"].values, "Số lượt": rv["Số lượt"].values,
+                           "Thu nhập tính từ raw": rv["Tổng nhận"].astype(int).values,
+                           "Người thụ hưởng thay thế": [rep.get(norm(n), "") for n in rv["Người nhận lương"]],
+                           "Ghi chú": [rnote.get(norm(n), "") for n in rv["Người nhận lương"]]})
+        ed2 = editor(tb, height=420, key=K(f"rp_ed_{tl}"), disabled=["STT", "Tên dự án", "Họ tên (theo raw)", "Field Lead", "Số lượt", "Thu nhập tính từ raw"],
+                     column_config={"Thu nhập tính từ raw": st.column_config.NumberColumn(format="%d"),
+                                    "Người thụ hưởng thay thế": st.column_config.TextColumn("Người thụ hưởng thay thế (nhập họ tên)")})
+        if st.button("💾 Lưu người thụ hưởng thay thế", type="primary", key=K("rp_save")):
+            rp, rn = PD.setdefault("replace", {}), PD.setdefault("replace_note", {})
+            for _, r in ed2.iterrows():
+                k_ = norm(r["Họ tên (theo raw)"])
+                b_ = str(r["Người thụ hưởng thay thế"] or "").strip()
+                if b_ and norm(b_) != k_:
+                    rp[k_] = b_
+                else:
+                    rp.pop(k_, None)
+                n_ = str(r["Ghi chú"] or "").strip()
+                if n_:
+                    rn[k_] = n_
+                else:
+                    rn.pop(k_, None)
             per_save(D)
-            st.session_state[K("_roster_done")] = (upx.name, upx.size)
-            st.success(f"Đã nạp {len(new_r)} nhân sự cho {period} (chỉ lấy họ tên và Lead, không lấy CCCD / tài khoản ngân hàng).")
+            st.success("Đã lưu. Bảng chuyển khoản bên dưới đã tính lại theo người thụ hưởng.")
             st.rerun()
-        except Exception as e:  # noqa: BLE001
-            st.error(f"Không đọc được file: {e}")
-    opts_l = sorted(set(leads_all) | set(roster["Field Lead"]))
-    ed = st.data_editor(roster, num_rows="dynamic", hide_index=True, height=300, key=K("sal_roster_ed"),
-                        column_config={"Field Lead": st.column_config.SelectboxColumn("Field Lead (team)", options=opts_l, required=True),
-                                       "Số tiền chuyển khoản": st.column_config.NumberColumn("Số tiền chuyển khoản", min_value=0, step=1000, format="%d"),
-                                       "Họ tên": st.column_config.TextColumn("Họ tên", required=True)})
-    cur = _clean_roster(ed)
-    r1, r2, r3 = st.columns([1, 1.5, 1.5])
-    if r1.button("💾 Lưu danh sách", key=K("sal_roster_save"), type="primary"):
-        PD["roster"] = cur.to_dict("records")
-        per_save(D)
-        st.success(f"Đã lưu danh sách nhân sự {period}.")
-    if r2.button("➗ Chia đều lương Lead cho team", key=K("sal_roster_split")):
-        c2 = cur.copy()
-        for _, rr in bylead.iterrows():
-            idx = c2.index[c2["Field Lead"] == rr["Lead"]]
-            if len(idx):
-                share = int(rr["TỔNG LƯƠNG"] // len(idx) // 1000 * 1000)
-                c2.loc[idx, "Số tiền chuyển khoản"] = share
-                c2.loc[idx[0], "Số tiền chuyển khoản"] += int(rr["TỔNG LƯƠNG"]) - share * len(idx)
-        PD["roster"] = c2.to_dict("records")
-        per_save(D)
-        st.rerun()
-    if r3.button("🏬 Chia theo cửa hàng phụ trách", key=K("sal_roster_bystore")):
-        PD["roster"] = split_by_stores(cur, bylead, upay).to_dict("records")
-        per_save(D)
-        st.rerun()
-    st.caption("'Chia theo cửa hàng phụ trách' chia tổng lương của Lead theo lương các cửa hàng từng người phụ trách (người chưa được gán cửa hàng nhận 0; chưa ai được gán thì chia đều).")
-    st_ = upay.groupby("Nhân sự phụ trách").agg(**{"Số cửa hàng phụ trách": ("store", "count"), "Lượt tính lương": ("Lượt", "sum"), "Lương cửa hàng": ("Lương cửa hàng", "sum")})
-    st_ = st_[st_.index != ""].reset_index().rename(columns={"Nhân sự phụ trách": "Họ tên"})
-    if not st_.empty:
-        sd = st_.copy()
-        sd["Lương cửa hàng"] = sd["Lương cửa hàng"].map(vnd)
-        show_df(sd, height=200)
-    alloc = cur.groupby("Field Lead")["Số tiền chuyển khoản"].agg(["count", "sum"]) if len(cur) else pd.DataFrame(columns=["count", "sum"])
-    rec = bylead[["Lead", "TỔNG LƯƠNG"]].merge(alloc, left_on="Lead", right_index=True, how="left").fillna({"count": 0, "sum": 0})
-    rec["Chênh lệch"] = rec["TỔNG LƯƠNG"] - rec["sum"]
-    rec["Đối chiếu"] = np.where((rec["count"] == 0), "⚠️ Chưa có nhân sự", np.where(rec["Chênh lệch"] == 0, "✅ Khớp", "⚠️ Lệch"))
-    rd2 = rec.rename(columns={"count": "Số nhân sự", "sum": "Đã phân bổ"}).copy()
-    for c in ["TỔNG LƯƠNG", "Đã phân bổ", "Chênh lệch"]:
-        rd2[c] = rd2[c].map(vnd)
-    show_df(rd2, height=200)
+        section("Bảng chuyển khoản (theo người thụ hưởng)", "Đúng thứ tự cột như sheet Chuyen khoan; thông tin cá nhân điền khi xuất file")
+        sv = staff if tl == "Tất cả" else staff[staff["Field Lead"] == tl]
+        ckv = pd.DataFrame({"STT": range(1, len(sv) + 1), "Tên dự án": "CPS", "Họ và tên nhân viên": sv["Người nhận lương"].values,
+                            "TOTAL": sv["Tổng nhận"].map(vnd).values, "Field Lead": sv["Field Lead"].values,
+                            "Thu nhập từ (người thực hiện theo raw)": sv["Thu nhập từ (người thực hiện theo raw)"].values})
+        show_df(ckv, height=min(80 + 36 * len(ckv), 460))
+        neg = sv[sv["Tổng nhận"] < 0]
+        if len(neg):
+            st.warning(f"{len(neg)} người có tổng nhận âm (khoản trừ lớn hơn thu nhập): kiểm tra lại đánh dấu hoặc người thụ hưởng.")
+        recon = bylead[["Field Lead", "Total lương"]].merge(staff.groupby("Field Lead")["Tổng nhận"].agg(["sum", "count"]).reset_index(),
+                                                             on="Field Lead", how="left").fillna(0)
+        recon["Khớp"] = np.where(recon["Total lương"].astype(int) == recon["sum"].astype(int), "✅ Khớp", "⚠️ Lệch")
+        show_df(_money_cols(recon.rename(columns={"sum": "Tổng chuyển khoản", "count": "Số người nhận"}), ["Total lương", "Tổng chuyển khoản"]))
 
-    section("Chốt kỳ và xuất file")
-    x1, x2, x3 = st.columns(3)
-    x1.download_button("📥 Xuất Excel – bảng lương, tổng hợp, cửa hàng, chuyển khoản", data=salary_excel(period, rows, bylead, upay, cur, cfg, qc_df),
-                       file_name=f"bang_luong_{sel}_{stamp()}.xlsx", mime=XLSX_MIME, key=K("sal_dl"))
-    if x2.button("🔒 Chốt kỳ lương", key=K("sal_lock"), help="Lưu bản chốt: số liệu kỳ này không đổi khi raw hay đơn giá thay đổi sau này"):
-        PD["config"] = cfg
-        PD["roster"] = cur.to_dict("records")
-        PD["result"] = {"bylead": json.loads(bylead.to_json(orient="records", force_ascii=False)), "rows": json.loads(rows.to_json(orient="records", force_ascii=False)),
-                        "units": json.loads(upay.to_json(orient="records", force_ascii=False)), "roster": cur.to_dict("records"), "cfg": cfg,
-                        "qc": json.loads(qc_df.to_json(orient="records", force_ascii=False))}
-        PD["locked"], PD["locked_at"] = True, _now_iso()
-        per_save(D)
-        st.rerun()
-    x3.download_button("📥 Tải salary_periods.json (lưu lên GitHub)", data=json.dumps(D, ensure_ascii=False).encode("utf-8"),
-                       file_name="salary_periods.json", mime="application/json", key=K("sal_per_dl"))
-    st.caption("Dữ liệu các kỳ lương lưu trên máy chủ nên mất khi app khởi động lại: tải salary_periods.json rồi upload lên GitHub (cùng thư mục app.py) để giữ lâu dài. "
-               "File này chứa họ tên và số tiền chuyển khoản, chỉ để trong repo Private.")
+    with t4:
+        st.caption("Gán lại cửa hàng sang Lead khác cho riêng kỳ này (lượt, hỗ trợ Lead và khấu trừ của cửa hàng chuyển theo).")
+        sl = PD.get("store_lead", {})
+        stores_ = sorted({u["Mã cửa hàng"] for u in ledger} | {r["Mã cửa hàng"] for r in rejects})
+        cur_lead = {u["Mã cửa hàng"]: u["Field Lead"] for u in ledger}
+        p1, p2 = st.columns([2, 1])
+        pick = p1.multiselect("Cửa hàng", stores_, format_func=lambda s_: f"{s_} ({cur_lead.get(s_, '')})", key=K("as_pick"))
+        tl2 = p2.selectbox("Gán về Lead", ["— chọn —", "(trả về Lead gốc)"] + leads_all, key=K("as_tl"))
+        if st.button(f"➡️ Áp dụng cho {len(pick)} cửa hàng", disabled=not pick or tl2.startswith("—"), type="primary", key=K("as_btn")):
+            for s_ in pick:
+                if tl2.startswith("("):
+                    PD.setdefault("store_lead", {}).pop(s_, None)
+                else:
+                    PD.setdefault("store_lead", {})[s_] = tl2
+            per_save(D)
+            st.rerun()
+        if sl:
+            show_df(pd.DataFrame([{"Mã cửa hàng": k_, "Lead kỳ này": v_} for k_, v_ in sl.items()]), height=220)
+
+    with t5:
+        c1, c2 = st.columns(2)
+        nn = c1.text_input("Ngày nộp", PD.get("ngay_nop", ""), key=K("nn"), placeholder="dd/mm/yyyy")
+        nt = c2.text_input("Ngày thanh toán", PD.get("ngay_tt", ""), key=K("nt"), placeholder="dd/mm/yyyy")
+        if (nn, nt) != (PD.get("ngay_nop", ""), PD.get("ngay_tt", "")):
+            PD["ngay_nop"], PD["ngay_tt"] = nn, nt
+            per_save(D)
+        pf = st.file_uploader("Thông tin cá nhân cho sheet Chuyển khoản (tuỳ chọn): nạp file bảng lương cũ có sheet 'Chuyen khoan'. "
+                              "Chỉ dùng khi xuất, không lưu lên máy chủ, không có trong file gửi Lead.", type=["xlsx"], key=K("pii_up"))
+        if pf is not None:
+            try:
+                st.session_state[K("pii")] = parse_pii_file(pf.getvalue())
+                up_pii = st.session_state[K("pii")]
+                matched = sum(1 for n_ in staff["Người nhận lương"] if norm(n_) in up_pii)
+                st.caption(f"Đã đọc thông tin của {len(up_pii)} người · khớp {matched}/{len(staff)} người nhận lương kỳ này.")
+            except Exception as ex:  # noqa: BLE001
+                st.error(f"Không đọc được file: {ex}")
+        snap = payroll_snapshot(sel, cfg, PD, ledger, rejects, res)
+        x1, x2 = st.columns(2)
+        x1.download_button("📥 Xuất bảng lương đầy đủ (theo mẫu)", data=payroll_xlsx_cached(snap, None, up_pii), file_name=f"bang_luong_{sel}_{stamp()}.xlsx",
+                           mime=XLSX_MIME, key=K("dl_full"), type="primary")
+        team = x2.selectbox("File cho từng team (để Lead gửi Field đối chiếu)", ["—"] + list(bylead["Field Lead"]), key=K("dl_team_pick"))
+        if team != "—":
+            x2.download_button(f"📥 Tải file team {team}", data=payroll_xlsx_cached(snap, team, None), file_name=f"bang_luong_{sel}_team_{stamp()}.xlsx",
+                               mime=XLSX_MIME, key=K("dl_team"))
+        section("Gửi Lead đối chiếu và chốt kỳ")
+        st.caption("📢 Gửi Lead: mỗi Lead thấy bảng lương team mình trong tab '💰 Lương team' và tải file về gửi Field đối chiếu "
+                   "(không có thông tin cá nhân). Lead thấy đúng bản đã gửi; sửa xong bấm gửi lại để cập nhật. "
+                   "🔒 Chốt kỳ: lưu bản cuối, không đổi khi raw thay đổi.")
+        if PD.get("published"):
+            st.info(f"Đang gửi Lead bản lúc {fmt_ts(PD.get('published_at', ''))}.")
+        g1, g2, g3 = st.columns(3)
+        if g1.button("📢 Gửi / cập nhật cho Lead đối chiếu", key=K("pub")):
+            PD["config"] = cfg
+            PD["result"], PD["published"], PD["published_at"] = snap, True, _now_iso()
+            per_save(D)
+            st.success("Đã gửi cho Lead.")
+        if PD.get("published") and g2.button("Thu hồi (ẩn với Lead)", key=K("unpub")):
+            PD["published"] = False
+            per_save(D)
+            st.rerun()
+        if g3.button("🔒 Chốt kỳ lương", key=K("lock"), type="primary"):
+            PD["config"] = cfg
+            PD["result"], PD["published"], PD["published_at"] = snap, True, _now_iso()
+            PD["locked"], PD["locked_at"] = True, _now_iso()
+            per_save(D)
+            st.rerun()
+        st.download_button("💾 Tải salary_periods.json (lưu lên GitHub)", data=json.dumps(D, ensure_ascii=False).encode("utf-8"),
+                           file_name="salary_periods.json", mime="application/json", key=K("per_dl"))
+        st.caption("Dữ liệu kỳ lương lưu trên máy chủ, mất khi app khởi động lại: tải salary_periods.json và upload lên GitHub (repo Private).")
+
+
+def tab_salary_lead():
+    """Lead xem bảng lương team mình theo bản Quản trị đã gửi, tải file gửi Field đối chiếu."""
+    D = per_load()
+    pub = sorted([k for k, v in D.items() if v.get("published") and v.get("result", {}).get("lines") is not None], reverse=True)
+    if not pub:
+        st.info("Chưa có kỳ lương nào được Quản trị gửi để đối chiếu.")
+        return
+    sel = st.selectbox("Kỳ lương", pub, format_func=lambda k: per_label(k) + (" 🔒 đã chốt" if D[k].get("locked") else " (đang đối chiếu)"))
+    PD = D[sel]
+    st.caption(f"Bản Quản trị gửi lúc {fmt_ts(PD.get('published_at', ''))}. Tải file, gửi từng Field đối chiếu; sai sót báo lại Quản trị để chỉnh và gửi lại.")
+    _show_snapshot(PD["result"], lead=MY_LEAD, key=f"lead_{sel}")
 
 
 # =====================================================================
@@ -5027,6 +5898,8 @@ def render_round(file_bytes, fname, label):
              ("⚠️ Bị từ chối", lambda: safe(tab_reject, P, file_bytes, f"{fname}" + (f", lưu lúc {_when}" if _when else ""))),
              ("👥 Nhân sự Field", lambda: safe(tab_field_staff, P)),
              ("📨 Yêu cầu bổ sung", lambda: safe(tab_requests, P))]
+    if ROLE == "lead":
+        plan.append(("💰 Lương team", lambda: safe(tab_salary_lead)))
     if IS_ADMIN:
         plan += [("🧭 Phân luồng Lead", lambda: safe(tab_routing, P, unres)),
                  ("📈 Hiệu suất QC", lambda: safe(tab_qc, P)),
