@@ -26,7 +26,7 @@ import streamlit as st
 st.set_page_config(page_title="CellphoneS Audit Platform", page_icon="📱",
                    layout="wide", initial_sidebar_state="auto")
 
-APP_VERSION = "6.9.0"
+APP_VERSION = "6.11.0"
 CPS_ITEMS = ["Demo", "Tủ máy", "Vách/Đảo", "CellphoneS"]
 DTV_ITEMS = ["Trade Audit DTV"]
 PLUS_ITEMS = [f"Plus {i}" for i in range(1, 6)]
@@ -326,6 +326,10 @@ def lead_cards(ls, kpi_label="CPS + DTV + Mystery"):
                                    ("Mystery", r["Mystery hoàn tất"], r["Mystery (giao)"], r["% Mystery"]),
                                    ("Plus", r["Plus hoàn thành"], r["Plus (plan)"], r["% Plus"])]:
             if not tot:
+                if name != "DTV" or "DTV" not in kpi_label:  # Lần 2 không có DTV: không hiện dòng này
+                    continue
+                rows += ('<div class="mrow"><span class="mn">DTV</span><div class="mbar"><span style="width:0%"></span></div>'
+                         '<span class="mv">0/0</span></div>')
                 continue
             rows += (f'<div class="mrow"><span class="mn">{name}</span><div class="mbar"><span style="width:{min(max(p, 0), 100):.0f}%;'
                      f'background:{tone(p)}"></span></div><span class="mv">{int(done)}/{int(tot)}</span></div>')
@@ -2453,21 +2457,24 @@ def tab_overview(P, cps_m, dtv_m, my_m, ls, label, n_alert=0, n_low=0, n_over=0,
     sp_cps = sp_o[sp_o["Hệ thống"] == "CPS"] if not sp_o.empty else sp_o
     n_up_full = int((sp_cps["up_stt"] == "UP_FULL").sum()) if len(sp_cps) else 0
     pp_o = P[P["Nghiệp vụ"].isin(["Trade", "Plus"]) & P["Hệ thống"].isin(["CPS", "DTV"])]
-    up_pl, ev_pl = int(pp_o["Đã up"].sum()), int(pp_o["Từng bị trả về"].sum()) if "Từng bị trả về" in pp_o.columns else int(pp_o["Bị từ chối"].sum())
-    err_o = pct(ev_pl, up_pl)
+    _es = err_stats(P) if len(P) else {"Plan đã up": 0, "Từng bị QC trả về": 0, "Tỷ lệ sai sót %": np.nan}
+    up_pl, ev_pl, err_o = _es["Plan đã up"], _es["Từng bị QC trả về"], _es["Tỷ lệ sai sót %"]
     cards = [kpi_card("CPS – Field đã up đủ", f"{n_up_full}/{len(sp_cps)}", "cửa hàng Field up đủ 4 hạng mục + Plus", pct(n_up_full, len(sp_cps))),
              kpi_card("CPS – QC đã duyệt đủ", f"{cd}/{ct}", "cửa hàng đạt đủ 4 hạng mục", pct(cd, ct))]
     if not l2:
-        cards.append(kpi_card("DTV – đủ hạng mục", f"{dd}/{dt}", "cửa hàng đã hoàn thành", pct(dd, dt)) if dt
-                     else kpi_card("DTV", "—", "Không có cửa hàng DTV"))
+        cards.append(kpi_card("DTV – đủ hạng mục", f"{dd}/{dt}", "cửa hàng có plan DTV trong raw đã hoàn thành", pct(dd, dt)) if dt
+                     else kpi_card("DTV – đủ hạng mục", "0/0", "Raw đợt này không có plan DTV · không tính vào KPI tổng"))
     cards.append(kpi_card("Plus – plan hoàn thành", f"{pdn}/{pt}", "Field và QC đều đã xong", pct(pdn, pt)))
     if not l2:
         cards.append(kpi_card("Mystery – cửa hàng hoàn tất", f"{md}/{mt}", "trên tổng số cửa hàng được giao", pct(md, mt)))
-    cards += [kpi_card("Tỷ lệ sai sót của Field", "—" if pd.isna(err_o) else f"{err_o:.1f}%", f"{ev_pl}/{up_pl} plan đã up từng bị QC trả về", None,
+    cards += [kpi_card("Tỷ lệ sai sót của Field", "—" if pd.isna(err_o) else f"{err_o:.1f}%", f"{ev_pl}/{up_pl} plan đã up từng bị QC trả về (tất cả nghiệp vụ)", None,
                        bad=bool(not pd.isna(err_o) and err_o >= 10)),
               kpi_card("Plan bị từ chối", int(P["Bị từ chối"].sum()), "cần chấm lại / bổ sung", None, bad=True),
               kpi_card("QC chưa chấm", int((P["_st"] == "WAIT_QC").sum()), "plan Field xong, chờ QC viên", None, bad=True)]
     st.markdown('<div class="kpi-row">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+
+    section("Tỷ lệ sai sót theo nghiệp vụ", "Tách riêng Trade Audit CPS, Trade Audit DTV, Trade Audit Plus, Mystery và CAMPUS để biết nghiệp vụ nào sai nhiều")
+    render_error_analysis(lead_filter(P), f"ov_{label}")
 
     section("Scorecard theo Lead", "KPI = số cửa hàng Lead đang quản lý · Xanh ≥ 80% · Cam 50–80% · Đỏ < 50%")
     lead_cards(ls, "CPS" if l2 else "CPS + DTV + Mystery")
@@ -2511,6 +2518,9 @@ def tab_trade(M, items, system, key, n_plans, label):
                    "Hãy xem mục 'Kiểm tra dữ liệu' (cột Chấm, Hệ thống, Hạng mục).")
     M = text_filter(lead_filter(M), ["Mã cửa hàng", "Địa chỉ cửa hàng", "Lead"], search)
     if M.empty:
+        if system == "DTV" and n_plans == 0:
+            st.info("DTV = 0/0: file raw của đợt này không có plan DTV nên không tính cửa hàng DTV vào tỷ lệ hoàn thành chung của các team.")
+            return
         why = "Lead đang chọn không quản lý cửa hàng này" if selected_leader != "Tất cả" else \
             f"danh sách cửa hàng chưa có shop {system}"
         st.info(f"Không có cửa hàng {system} để hiển thị ({why}).")
@@ -3095,6 +3105,176 @@ def upload_by_lead(P):
     return pd.DataFrame(rows)
 
 
+# =====================================================================
+# Tỷ lệ sai sót theo nghiệp vụ (Trade Audit CPS / DTV, Trade Audit Plus, Mystery, CAMPUS)
+# Sai sót = plan Field đã up nhưng TỪNG bị QC trả về (kể cả plan đã bổ sung xong) / plan Field đã up.
+# =====================================================================
+ERR_ORDER = ["Trade Audit CPS", "Trade Audit DTV", "Trade Audit Plus", "Mystery", "CAMPUS"]
+ERR_COLORS = {"Trade Audit CPS": "#2e90fa", "Trade Audit DTV": "#7a5af8", "Trade Audit Plus": "#06aed4",
+              "Mystery": "#f79009", "CAMPUS": "#ee46bc", "TỔNG CỘNG": "#d70018"}
+
+
+def err_group(nv, ht):
+    if ht == "CAMPUS":
+        return "CAMPUS"
+    if nv == "Trade":
+        return "Trade Audit DTV" if ht == "DTV" else "Trade Audit CPS"
+    if nv == "Plus":
+        return "Trade Audit Plus"
+    return "Mystery"
+
+
+def with_err_group(P):
+    if P is None or P.empty:
+        return P.assign(_g=pd.Series(dtype=str)) if P is not None else pd.DataFrame()
+    return P.assign(_g=[err_group(a, b) for a, b in zip(P["Nghiệp vụ"], P["Hệ thống"])])
+
+
+def err_stats(g):
+    """Chỉ số sai sót của một nhóm plan."""
+    ever = (g["Từng bị trả về"] if "Từng bị trả về" in g.columns else g["Bị từ chối"]).astype(bool)
+    times = (g["Số lần bị trả về"] if "Số lần bị trả về" in g.columns else ever.astype(int)).fillna(0).astype(int)
+    up, ev, now = int(g["Đã up"].sum()), int(ever.sum()), int(g["Bị từ chối"].sum())
+    return {"Plan được giao": len(g), "Plan đã up": up, "% plan đã up": pct(up, len(g)),
+            "Từng bị QC trả về": ev, "Đang bị trả về (chưa bổ sung)": now, "Đã bổ sung sau khi bị trả về": max(ev - now, 0),
+            "Bị trả về từ 2 lần": int((times >= 2).sum()), "Tổng lượt trả về": int(times.sum()),
+            "Tỷ lệ sai sót %": pct(ev, up)}
+
+
+def error_by_business(P):
+    d = with_err_group(P)
+    if d.empty:
+        return pd.DataFrame()
+    rows = [{"Nghiệp vụ": k, **err_stats(d[d["_g"] == k])} for k in ERR_ORDER if (d["_g"] == k).any()]
+    if len(rows) > 1:
+        rows.append({"Nghiệp vụ": "TỔNG CỘNG", **err_stats(d)})
+    return pd.DataFrame(rows)
+
+
+def error_by_item(P):
+    d = with_err_group(P)
+    if d.empty:
+        return pd.DataFrame()
+    rows = []
+    for k in ERR_ORDER:
+        gk = d[d["_g"] == k]
+        for it, g in gk.groupby("Hạng mục"):
+            rows.append({"Nghiệp vụ": k, "Hạng mục": it, **err_stats(g)})
+    return pd.DataFrame(rows)
+
+
+def error_pivot(P, by, label):
+    """Bảng tỷ lệ sai sót theo `by` (Lead / Field) × nghiệp vụ: mỗi nghiệp vụ một cột % và một cột 'sai/đã up'."""
+    d = with_err_group(P)
+    if d.empty:
+        return pd.DataFrame()
+    groups = [k for k in ERR_ORDER if (d["_g"] == k).any()]
+    rows = []
+    for key, g in d.groupby(by):
+        r = {label: key}
+        for k in groups:
+            s = err_stats(g[g["_g"] == k]) if (g["_g"] == k).any() else None
+            r[f"{k} – sai sót %"] = s["Tỷ lệ sai sót %"] if s else np.nan
+            r[f"{k} – sai/đã up"] = f'{s["Từng bị QC trả về"]}/{s["Plan đã up"]}' if s else "—"
+        t = err_stats(g)
+        r["TỔNG – sai sót %"], r["TỔNG – sai/đã up"] = t["Tỷ lệ sai sót %"], f'{t["Từng bị QC trả về"]}/{t["Plan đã up"]}'
+        rows.append(r)
+    return pd.DataFrame(rows).sort_values("TỔNG – sai sót %", ascending=False, na_position="last").reset_index(drop=True)
+
+
+def error_plan_list(P):
+    d = with_err_group(P)
+    if d.empty:
+        return pd.DataFrame()
+    ever = (d["Từng bị trả về"] if "Từng bị trả về" in d.columns else d["Bị từ chối"]).astype(bool)
+    x = d[ever].copy()
+    if x.empty:
+        return pd.DataFrame()
+    stt = np.select([x["Bị từ chối"], x["Hoàn thành"]], ["❌ Đang bị trả về, chưa bổ sung", "✅ Đã bổ sung, QC đã duyệt"],
+                    "🕓 Đã bổ sung, chờ QC duyệt lại")
+    times = x["Số lần bị trả về"] if "Số lần bị trả về" in x.columns else 1
+    out = pd.DataFrame({"Nghiệp vụ": x["_g"], "Hạng mục": x["Hạng mục"], "Lead": x["Lead"], "Mã cửa hàng": x["store"],
+                        "Tên plan": x["Tên Plan"], "Người thực hiện": x["Field name"].apply(clean_name),
+                        "Số lần bị trả về": times, "Tình trạng hiện tại": stt,
+                        "Lý do QC (ghi chú hiện có)": x["Ghi chú QC"].replace("", "—")})
+    out["_o"] = out["Nghiệp vụ"].map({k: i for i, k in enumerate(ERR_ORDER)})
+    return out.sort_values(["_o", "Số lần bị trả về"], ascending=[True, False]).drop(columns="_o").reset_index(drop=True)
+
+
+ERR_PCT_COLS = ["% plan đã up", "Tỷ lệ sai sót %"]
+
+
+def render_error_analysis(P, key):
+    """Phân tích tỷ lệ sai sót theo nghiệp vụ: thẻ KPI, bảng, biểu đồ, chi tiết theo hạng mục / Lead / Field / plan."""
+    bz = error_by_business(P)
+    if bz.empty:
+        st.info("Chưa có plan nào để tính tỷ lệ sai sót.")
+        return
+    cards = []
+    for _, r in bz.iterrows():
+        v = r["Tỷ lệ sai sót %"]
+        cards.append(kpi_card(f"Sai sót – {r['Nghiệp vụ']}", "—" if pd.isna(v) else f"{v:.1f}%",
+                              f"{r['Từng bị QC trả về']}/{r['Plan đã up']} plan đã up từng bị trả về", None,
+                              bad=bool(not pd.isna(v) and v >= 10)))
+    st.markdown('<div class="kpi-row compact">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+    st.caption("**Tỷ lệ sai sót** = số plan Field đã up mà TỪNG bị QC trả về (kể cả plan đã bổ sung xong) / số plan Field đã up. "
+               "Plan bị trả về nhiều lần vẫn tính 1 plan sai; số lần lặp lại xem ở cột 'Bị trả về từ 2 lần' và 'Tổng lượt trả về'.")
+    show_df(bz, column_config=PCT_CFG(ERR_PCT_COLS))
+    ch = bz[bz["Nghiệp vụ"] != "TỔNG CỘNG"]
+    if len(ch):
+        a, b = st.columns(2)
+        with a:
+            fig = px.bar(ch, x="Nghiệp vụ", y="Tỷ lệ sai sót %", color="Nghiệp vụ", color_discrete_map=ERR_COLORS,
+                         title="Tỷ lệ sai sót theo nghiệp vụ (%)", text_auto=".1f")
+            fig.update_layout(showlegend=False)
+            show_chart(fig)
+        with b:
+            long = ch.melt(id_vars="Nghiệp vụ", value_vars=["Đang bị trả về (chưa bổ sung)", "Đã bổ sung sau khi bị trả về"],
+                           var_name="Tình trạng", value_name="Số plan")
+            fig = px.bar(long, x="Nghiệp vụ", y="Số plan", color="Tình trạng", barmode="stack", text_auto=True,
+                         title="Plan từng bị trả về: còn tồn / đã bổ sung",
+                         color_discrete_map={"Đang bị trả về (chưa bổ sung)": "#f04438", "Đã bổ sung sau khi bị trả về": "#12b76a"})
+            show_chart(fig)
+    it = error_by_item(P)
+    ld = error_pivot(P, "Lead", "Lead")
+    fd = error_pivot(P.assign(_fn=P["Field name"].fillna("").astype(str).str.strip().replace("", "(chưa gán)")), "_fn", "Nhân sự Field")
+    pl = error_plan_list(P)
+    t1, t2, t3, t4 = st.tabs(["Theo hạng mục", "Theo Lead", "Theo nhân sự Field", f"Danh sách plan bị trả về ({len(pl)})"])
+    with t1:
+        st.caption("Trade Audit CPS: Demo / Tủ máy / Vách-Đảo / CellphoneS · Trade Audit Plus: Plus 1 → 5 · Mystery: theo kịch bản.")
+        if it.empty:
+            st.info("Chưa có dữ liệu.")
+        else:
+            show_df(it, height=min(80 + 36 * len(it), 460), column_config=PCT_CFG(ERR_PCT_COLS))
+            fig = px.bar(it, x="Hạng mục", y="Tỷ lệ sai sót %", color="Nghiệp vụ", color_discrete_map=ERR_COLORS, barmode="group",
+                         text_auto=".1f", title="Tỷ lệ sai sót theo hạng mục (%)")
+            show_chart(fig)
+    pc = lambda df: PCT_CFG([c for c in df.columns if c.endswith("sai sót %")])  # noqa: E731
+    with t2:
+        if ld.empty:
+            st.info("Chưa có dữ liệu.")
+        else:
+            show_df(ld, column_config=pc(ld))
+    with t3:
+        if fd.empty:
+            st.info("Chưa có dữ liệu.")
+        else:
+            st.caption("Sắp xếp theo tỷ lệ sai sót tổng giảm dần. Ô '—' = người đó không có plan ở nghiệp vụ này.")
+            show_df(fd, height=420, column_config=pc(fd))
+    with t4:
+        if pl.empty:
+            st.success("Chưa có plan nào từng bị QC trả về.")
+        else:
+            nv = st.multiselect("Lọc nghiệp vụ", [k for k in ERR_ORDER if k in set(pl["Nghiệp vụ"])], key=f"err_nv_{key}")
+            v = pl[pl["Nghiệp vụ"].isin(nv)] if nv else pl
+            show_df(v, height=420, column_config={"Lý do QC (ghi chú hiện có)": st.column_config.TextColumn(width="large")})
+            st.caption("Lý do QC lấy từ ghi chú hiện có trong file raw; plan đã bổ sung xong có thể không còn ghi chú.")
+    st.download_button("📥 Xuất Excel – phân tích sai sót theo nghiệp vụ",
+                       data=to_excel_multi({"Theo nghiep vu": bz, "Theo hang muc": it, "Theo Lead": ld, "Theo Field": fd,
+                                            "Plan bi tra ve": pl}),
+                       file_name=f"ty_le_sai_sot_theo_nghiep_vu_{stamp()}.xlsx", mime=XLSX_MIME, key=f"dl_err_{key}")
+
+
 def tab_field_staff(P):
     t = text_filter(lead_filter(P), ["Field name", "Tên Plan", "store"], search)
     users = load_users(users_signature())
@@ -3159,6 +3339,13 @@ def tab_field_staff(P):
             show_chart(fig2)
     section("Bảng kết quả từng nhân sự Field", "Chọn một người ở bên dưới để xem chi tiết plan của họ")
     show_df(g, height=420, column_config=PCT_CFG(["% cửa hàng up đủ", "% plan đã up", "Tỷ lệ sai sót %"]))
+    section("Tỷ lệ sai sót của từng Field theo nghiệp vụ", "Trade Audit CPS / DTV, Trade Audit Plus, Mystery, CAMPUS tách riêng")
+    fdp = error_pivot(t, "_n", "Nhân sự Field")
+    if fdp.empty:
+        st.info("Chưa có dữ liệu.")
+    else:
+        show_df(fdp, height=380, column_config=PCT_CFG([c for c in fdp.columns if c.endswith("sai sót %")]))
+        dl_button(fdp, "Sai_sot_Field_theo_NV", f"Sai_sot_Field_theo_nghiep_vu_{stamp()}.xlsx", "dl_err_field_staff")
     pick = st.selectbox("Xem chi tiết plan của", ["—"] + g["Nhân sự Field"].tolist(), key="staff_pick")
     if pick != "—":
         d = t[t["_n"] == pick]
@@ -3370,6 +3557,11 @@ def field_home(P, P_all, IV, label):
          kpi_card("Tỷ lệ sai sót", "—" if pd.isna(err) else f"{err:.1f}%", f"{ever}/{upl} plan đã up từng bị QC trả về", None,
                   bad=bool(not pd.isna(err) and err >= 10))]
     st.markdown('<div class="kpi-row compact">' + "".join(q) + "</div>", unsafe_allow_html=True)
+    _bz = error_by_business(P)
+    if len(_bz):
+        st.caption("Tỷ lệ sai sót của bạn theo từng nghiệp vụ:")
+        show_df(_bz[["Nghiệp vụ", "Plan đã up", "Từng bị QC trả về", "Đang bị trả về (chưa bổ sung)", "Bị trả về từ 2 lần", "Tỷ lệ sai sót %"]],
+                column_config=PCT_CFG(["Tỷ lệ sai sót %"]))
     others = P[~P["Nghiệp vụ"].isin(["Trade", "Plus"]) | ~P["Hệ thống"].isin(["CPS", "DTV"])]
     if len(others):
         st.caption(f"Mystery/CAMPUS: {int(others['Hoàn thành'].sum())}/{len(others)} plan hoàn thành")
@@ -4771,7 +4963,14 @@ def analyze(P, label, scope=None):
     scope = stores if scope is None else scope
     only_l2 = label == "Lần 2"
     cps_m = store_matrix(P, scope, "CPS", CPS_ITEMS, only_l2)
-    dtv_m = store_matrix(P, scope, "DTV", DTV_ITEMS) if not only_l2 else store_matrix(P.iloc[0:0], scope.iloc[0:0], "DTV", DTV_ITEMS)
+    # DTV lấy theo file raw: chỉ tính cửa hàng DTV có plan Trade DTV trong raw của đợt này.
+    # Tháng nào raw không có plan DTV (ví dụ tháng 11) thì DTV = 0/0 và không cộng vào KPI tổng của các team.
+    dtv_codes = set(P.loc[(P["Nghiệp vụ"] == "Trade") & (P["Hệ thống"] == "DTV"), "store"])
+    dtv_scope = scope[scope["Mã cửa hàng"].isin(dtv_codes)] if not scope.empty else scope
+    if only_l2 or not dtv_codes:
+        dtv_m = store_matrix(P.iloc[0:0], scope.iloc[0:0], "DTV", DTV_ITEMS)
+    else:
+        dtv_m = store_matrix(P, dtv_scope, "DTV", DTV_ITEMS)
     my_m = mystery_matrix(P, scope) if not only_l2 else mystery_matrix(P.iloc[0:0], scope.iloc[0:0])
     return cps_m, dtv_m, my_m, lead_summary(P, scope, cps_m, dtv_m, my_m)
 
