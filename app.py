@@ -27,7 +27,7 @@ import streamlit as st
 st.set_page_config(page_title="CellphoneS Audit Platform", page_icon="📱",
                    layout="wide", initial_sidebar_state="auto")
 
-APP_VERSION = "7.0.0"
+APP_VERSION = "7.2.0"
 CPS_ITEMS = ["Demo", "Tủ máy", "Vách/Đảo", "CellphoneS"]
 DTV_ITEMS = ["Trade Audit DTV"]
 PLUS_ITEMS = [f"Plus {i}" for i in range(1, 6)]
@@ -1147,8 +1147,14 @@ def split_notices(IVc):
     return wrong, low
 
 
-def _notices_body(wrong, low, over, unres, resets):
+def _notices_body(wrong, low, over, unres, resets, gap=None):
+    gap = gap if gap is not None else pd.DataFrame()
+    gviol = gap[gap["Tình trạng"] == GAP_VIOL] if len(gap) else gap
+    gwait = gap[gap["Tình trạng"] == GAP_WAIT] if len(gap) else gap
     parts = []
+    if len(gviol) or len(gwait):
+        nv_, nw_ = (gviol["Mã cửa hàng"].nunique() if len(gviol) else 0), (gwait["Mã cửa hàng"].nunique() if len(gwait) else 0)
+        parts.append((f"⏱️ Khoảng cách {GAP_DAYS} ngày L1–L2 ({nv_ + nw_})", "gap"))
     if len(resets):
         parts.append((f"🔑 Yêu cầu mật khẩu ({len(resets)})", "reset"))
     if len(unres):
@@ -1177,6 +1183,21 @@ def _notices_body(wrong, low, over, unres, resets):
                 t = overdue_table(over, e2m)
                 show_df(t, height=min(60 + 36 * len(t), 320), column_config={"Lý do từ chối": st.column_config.TextColumn(width="large")})
                 dl_button(t, "Qua_han_bo_sung", f"Plan_qua_han_bo_sung_{stamp()}.xlsx", "dl_over_dialog")
+            elif kind == "gap":
+                st.markdown(f"**Quy định:** Trade Audit và Trade Audit Plus của cùng cửa hàng, Field chỉ được up **Lần 2 sau Lần 1 "
+                            f"ít nhất {GAP_DAYS} ngày** (tính theo ngày thực hiện).")
+                if len(gviol):
+                    st.error(f"🚨 {gviol['Mã cửa hàng'].nunique()} cửa hàng đã up Lần 2 khi chưa đủ {GAP_DAYS} ngày. Kiểm tra và xử lý với Field.")
+                    cv = ["Lead", "Mã cửa hàng", "Nghiệp vụ", "Ngày up cuối Lần 1", "Ngày up đầu Lần 2", "Khoảng cách (ngày)", "Thiếu (ngày)",
+                          "Người thực hiện Lần 2", "Plan Lần 2 up quá sớm"]
+                    show_df(gviol[cv], height=min(60 + 36 * len(gviol), 280))
+                if len(gwait):
+                    st.warning(f"⏳ {gwait['Mã cửa hàng'].nunique()} cửa hàng CHƯA được up Lần 2. Không up trước ngày ghi ở cột "
+                               "'Được up Lần 2 từ ngày'.")
+                    cw = ["Lead", "Mã cửa hàng", "Nghiệp vụ", "Ngày up cuối Lần 1", "Được up Lần 2 từ ngày", "Người thực hiện Lần 1"]
+                    show_df(gwait[cw], height=min(60 + 36 * len(gwait), 280))
+                dl_button(gap_view(pd.concat([gviol, gwait])), "Khoang_cach_L1_L2", f"Khoang_cach_{GAP_DAYS}_ngay_L1_L2_{stamp()}.xlsx", "dl_gap_dialog")
+                st.caption("Xem đầy đủ ở tab '⏱️ Khoảng cách L1–L2'.")
             elif kind == "wrong":
                 st.error(f"🚨 {len(wrong)} bài Plus phỏng vấn SAI ĐỐI TƯỢNG. Chỉ nhận bài của nhân viên bán hàng, "
                          "trưởng/quản lý cửa hàng, trợ lý cửa hàng và các vị trí AIO.")
@@ -1194,28 +1215,32 @@ def _notices_body(wrong, low, over, unres, resets):
 show_notices = _dialog("🔔 Thông báo cần xử lý", width="large")(_notices_body) if _dialog else None
 
 
-def bell(wrong, low, over, unres, resets, tag):
+def bell(wrong, low, over, unres, resets, tag, gap=None):
     """Chuông thông báo (góc trên bên phải). Đỏ nhấp nháy khi có việc khẩn (chưa rõ Lead, quá hạn bổ sung, sai đối tượng),
     cam khi chỉ có nhân viên dưới ngưỡng cần follow. Mỗi người chỉ thấy phần liên quan; admin thấy toàn bộ.
     Tự bật popup 1 lần khi có thông báo mới."""
-    n = {"reset": len(resets), "unres": len(unres), "over": len(over), "wrong": len(wrong), "low": len(low)}
+    gap = gap if gap is not None else pd.DataFrame()
+    nst = (lambda k: int(gap.loc[gap["Tình trạng"] == k, "Mã cửa hàng"].nunique()) if len(gap) else 0)
+    n = {"reset": len(resets), "unres": len(unres), "over": len(over), "gap": nst(GAP_VIOL), "gapw": nst(GAP_WAIT),
+         "wrong": len(wrong), "low": len(low)}
     total = sum(n.values())
     txt = {"reset": f"{n['reset']} yêu cầu mật khẩu", "unres": f"{n['unres']} chưa rõ Lead", "over": f"{n['over']} quá hạn bổ sung",
+           "gap": f"{n['gap']} chưa đủ {GAP_DAYS} ngày L1–L2", "gapw": f"{n['gapw']} chưa đến ngày up L2",
            "wrong": f"{n['wrong']} sai đối tượng", "low": f"{n['low']} dưới {THR}%"}
-    parts = [txt[k] for k in ("reset", "unres", "over", "wrong", "low") if n[k]]
+    parts = [txt[k] for k in ("reset", "unres", "over", "gap", "gapw", "wrong", "low") if n[k]]
     label = "🔔 Không có thông báo" if not total else ("🔔 " + " · ".join(parts) if len(parts) <= 2 else f"🔔 {total} thông báo")
-    urgent = n["reset"] or n["unres"] or n["over"] or n["wrong"]
-    clicked = st.button(label, key="bell_alert" if urgent else "bell_warn" if n["low"] else "bell_ok",
+    urgent = n["reset"] or n["unres"] or n["over"] or n["gap"] or n["wrong"]
+    clicked = st.button(label, key="bell_alert" if urgent else "bell_warn" if (n["low"] or n["gapw"]) else "bell_ok",
                         help="; ".join(parts) if parts else "Không có thông báo")
-    sig = f"{tag}|{n['reset']}|{n['unres']}|{n['over']}|{n['wrong']}|{n['low']}"
+    sig = f"{tag}|{n['reset']}|{n['unres']}|{n['over']}|{n['gap']}|{n['gapw']}|{n['wrong']}|{n['low']}"
     auto = total > 0 and st.session_state.get("bell_seen") != sig
     if auto:
         st.session_state["bell_seen"] = sig
     if total and (clicked or auto):
         if show_notices:
-            show_notices(wrong, low, over, unres, resets)
+            show_notices(wrong, low, over, unres, resets, gap)
         else:
-            _notices_body(wrong, low, over, unres, resets)
+            _notices_body(wrong, low, over, unres, resets, gap)
 
 
 # =====================================================================
@@ -2309,9 +2334,12 @@ with st.sidebar:
         selected_leader = st.selectbox("Lead", ["Tất cả"] + leaders)
     search = st.text_input("Tìm cửa hàng / NV / MSNV", "")
     THR, DEFAULT_MAX, ALLOWED_KW, CAMPUS_KW, u3, u4, OVERDUE_DAYS = 80, 100, DEFAULT_ALLOWED, "CAMPUS", None, None, 2
+    GAP_DAYS = 7
     if IS_ADMIN:
         with st.expander("⚙️ Thiết lập"):
             THR = st.slider("Ngưỡng điểm trả bài (%)", 50, 100, 80, 5)
+            GAP_DAYS = st.slider("Khoảng cách tối thiểu giữa Lần 1 và Lần 2 Field upload (ngày)", 1, 30, 7,
+                                 help="Trade Audit và Trade Audit Plus của cùng cửa hàng: Lần 2 phải up sau Lần 1 ít nhất ngần này ngày.")
             OVERDUE_DAYS = st.slider("Plan bị từ chối quá hạn bổ sung sau (ngày)", 1, 10, 2,
                                      help="Plan bị từ chối mà sau ngần này ngày (tính từ ngày update trong raw) vẫn chưa bổ sung sẽ báo quá hạn tới Field, Lead và Quản trị.")
             DEFAULT_MAX = st.number_input("Điểm tối đa (khi raw thiếu 'Thang điểm')", 1, 1000, 100)
@@ -2432,7 +2460,114 @@ def safe(fn, *args, **kw):
             st.code(traceback.format_exc())
 
 
-def tab_overview(P, cps_m, dtv_m, my_m, ls, label, n_alert=0, n_low=0, n_over=0, n_unres=0, n_reset=0):
+# =====================================================================
+# Khoảng cách tối thiểu giữa Lần 1 và Lần 2 Field upload (Trade Audit, Trade Audit Plus)
+# =====================================================================
+GAP_VIOL, GAP_WAIT, GAP_READY, GAP_OK = "🚨 Chưa đủ khoảng cách", "⏳ Chưa đến ngày up Lần 2", "🟢 Đã có thể up Lần 2", "✅ Đủ khoảng cách"
+GAP_NV = {"Trade": "Trade Audit", "Plus": "Trade Audit Plus"}
+
+
+def _names(s):
+    return ", ".join(sorted({clean_name(x) for x in s if clean_name(x)}))
+
+
+def round_gap_df(min_days):
+    """Mỗi dòng = cửa hàng × nghiệp vụ (Trade Audit / Trade Audit Plus):
+    ngày Field up cuối cùng của Lần 1, ngày up sớm nhất của Lần 2 và số ngày cách nhau (theo cột 'Ngày thực hiện' trong raw).
+    Lần 2 chưa up thì cho biết ngày sớm nhất được up."""
+    Ps = {}
+    for label, pre in (("Lần 1", "l1"), ("Lần 2", "l2")):
+        b = st.session_state.get(f"{pre}_bytes")
+        if b is None:
+            continue
+        P = compute_all(b, label, stores, DEFAULT_MAX, CAMPUS_KW, APP_VERSION)["P"]
+        if P.empty:
+            continue
+        P = P[P["Nghiệp vụ"].isin(list(GAP_NV)) & P["Hệ thống"].isin(["CPS", "DTV"])].copy()
+        P["th_date"] = pd.to_datetime(P["th_date"], errors="coerce").dt.normalize()
+        Ps[label] = P[P["th_date"].notna()]
+    cols = ["Lead", "Mã cửa hàng", "Nghiệp vụ", "Ngày up cuối Lần 1", "Ngày up đầu Lần 2", "Khoảng cách (ngày)", "Thiếu (ngày)",
+            "Được up Lần 2 từ ngày", "Tình trạng", "Người thực hiện Lần 1", "Người thực hiện Lần 2", "Plan Lần 2 up quá sớm", "_names"]
+    if "Lần 1" not in Ps or Ps["Lần 1"].empty:
+        return pd.DataFrame(columns=cols)
+    today = pd.Timestamp.now(tz="Asia/Ho_Chi_Minh").tz_localize(None).normalize()
+    a = Ps["Lần 1"]
+    g1 = a.groupby(["store", "Nghiệp vụ"]).agg(L1=("th_date", "max"), Lead=("Lead", "first"), w1=("Field name", _names))
+    b2 = Ps.get("Lần 2", a.iloc[0:0])
+    g2 = b2.groupby(["store", "Nghiệp vụ"]).agg(L2=("th_date", "min"), w2=("Field name", _names))
+    m = g1.join(g2, how="left").reset_index()
+    m["earliest"] = m["L1"] + pd.Timedelta(days=int(min_days))
+    early = {}
+    for (code, nv), g in b2.groupby(["store", "Nghiệp vụ"]):
+        lim = m.loc[(m["store"] == code) & (m["Nghiệp vụ"] == nv), "earliest"]
+        if len(lim):
+            bad = g[g["th_date"] < lim.iloc[0]]
+            early[(code, nv)] = "; ".join(f"{r['Tên Plan']} ({r['th_date']:%d/%m})" for _, r in bad.iterrows())
+    gap = (m["L2"] - m["L1"]).dt.days
+    st_ = np.select([m["L2"].notna() & (gap < min_days), m["L2"].notna(), m["earliest"] > today],
+                    [GAP_VIOL, GAP_OK, GAP_WAIT], GAP_READY)
+    out = pd.DataFrame({
+        "Lead": m["Lead"], "Mã cửa hàng": m["store"], "Nghiệp vụ": m["Nghiệp vụ"].map(GAP_NV),
+        "Ngày up cuối Lần 1": m["L1"].dt.strftime("%d/%m/%Y"), "Ngày up đầu Lần 2": m["L2"].dt.strftime("%d/%m/%Y").fillna("—"),
+        "Khoảng cách (ngày)": gap.astype("Int64"), "Thiếu (ngày)": pd.Series(np.where(st_ == GAP_VIOL, int(min_days) - gap, np.nan)).astype("Int64"),
+        "Được up Lần 2 từ ngày": m["earliest"].dt.strftime("%d/%m/%Y"), "Tình trạng": st_,
+        "Người thực hiện Lần 1": m["w1"], "Người thực hiện Lần 2": m["w2"].fillna(""),
+        "Plan Lần 2 up quá sớm": [early.get((c, n), "") for c, n in zip(m["store"], m["Nghiệp vụ"])],
+        "_names": [{norm(x) for x in f"{p}, {q}".split(", ") if norm(x)} for p, q in zip(m["w1"], m["w2"].fillna(""))]})
+    order = {GAP_VIOL: 0, GAP_READY: 1, GAP_WAIT: 2, GAP_OK: 3}
+    return out.assign(_o=out["Tình trạng"].map(order)).sort_values(["_o", "Lead", "Mã cửa hàng"]).drop(columns="_o").reset_index(drop=True)
+
+
+def gap_scope(df):
+    """Mỗi người chỉ thấy phần của mình: Lead thấy team, Field thấy cửa hàng mình thực hiện."""
+    if df is None or df.empty:
+        return df
+    if ROLE == "lead":
+        return df[df["Lead"] == MY_LEAD]
+    if ROLE == "field":
+        return df[df["_names"].apply(lambda s: bool(s & MY_NAMES))]
+    return lead_filter(df)
+
+
+def gap_view(df):
+    return df.drop(columns=[c for c in df.columns if c.startswith("_")])
+
+
+def tab_gap(G, key):
+    st.caption(f"Quy định: Trade Audit và Trade Audit Plus của cùng một cửa hàng, Lần 2 phải được Field upload sau Lần 1 "
+               f"**ít nhất {GAP_DAYS} ngày** (tính theo cột 'Ngày thực hiện' trong raw: ngày up cuối Lần 1 → ngày up sớm nhất Lần 2).")
+    if G is None or G.empty:
+        st.info("Chưa có dữ liệu Lần 1 có ngày thực hiện (cột 'Ngày thực hiện' trong raw) để tính khoảng cách.")
+        return
+    if st.session_state.get("l2_bytes") is None:
+        st.info("Chưa nạp raw Lần 2: bảng dưới cho biết từng cửa hàng được up Lần 2 từ ngày nào.")
+    cnt = G["Tình trạng"].value_counts()
+    cs = G.groupby("Tình trạng")["Mã cửa hàng"].nunique()
+    cards = [kpi_card("Chưa đủ khoảng cách", f"{int(cs.get(GAP_VIOL, 0))} cửa hàng", f"Lần 2 up khi chưa đủ {GAP_DAYS} ngày", None, bad=bool(cnt.get(GAP_VIOL, 0))),
+             kpi_card("Chưa đến ngày up Lần 2", f"{int(cs.get(GAP_WAIT, 0))} cửa hàng", "Field chưa được up Lần 2"),
+             kpi_card("Đã có thể up Lần 2", f"{int(cs.get(GAP_READY, 0))} cửa hàng", "đủ ngày, Lần 2 chưa up"),
+             kpi_card("Đủ khoảng cách", f"{int(cs.get(GAP_OK, 0))} cửa hàng", "Lần 2 đã up đúng quy định")]
+    st.markdown('<div class="kpi-row compact">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+    f1, f2, f3 = st.columns([2, 1, 2])
+    flt = f1.multiselect("Tình trạng", [GAP_VIOL, GAP_READY, GAP_WAIT, GAP_OK], default=[x for x in [GAP_VIOL, GAP_READY, GAP_WAIT] if cnt.get(x, 0)],
+                         key=f"gap_st_{key}")
+    nv = f2.selectbox("Nghiệp vụ", ["Tất cả", "Trade Audit", "Trade Audit Plus"], key=f"gap_nv_{key}")
+    q = f3.text_input("🔎 Mã cửa hàng / người thực hiện", key=f"gap_q_{key}")
+    v = G[G["Tình trạng"].isin(flt)] if flt else G
+    if nv != "Tất cả":
+        v = v[v["Nghiệp vụ"] == nv]
+    v = token_filter(v, ["Mã cửa hàng", "Người thực hiện Lần 1", "Người thực hiện Lần 2"], q)
+    st.caption(f"{len(v)} / {len(G)} dòng (cửa hàng × nghiệp vụ)")
+    show_df(gap_view(v), height=min(80 + 36 * len(v), 520),
+            column_config={"Plan Lần 2 up quá sớm": st.column_config.TextColumn(width="large")})
+    if len(v):
+        dl_button(gap_view(v), "Khoang_cach_L1_L2", f"Khoang_cach_L1_L2_{stamp()}.xlsx", f"dl_gap_{key}")
+
+
+def tab_overview(P, cps_m, dtv_m, my_m, ls, label, n_alert=0, n_low=0, n_over=0, n_unres=0, n_reset=0, n_gap=0):
+    if n_gap:
+        st.error(f"⏱️ Có {n_gap} cửa hàng có Lần 2 Field upload chưa đủ {GAP_DAYS} ngày sau Lần 1 (Trade Audit / Plus). "
+                 "Bấm chuông 🔔 hoặc mở tab '⏱️ Khoảng cách L1–L2'.")
     if n_reset:
         st.error(f"🔑 Có {n_reset} người dùng đang chờ cấp mã kích hoạt / đặt lại mật khẩu. Mở tab '🔐 Tài khoản' (hoặc bấm chuông 🔔) để cấp mã.")
     if n_unres:
@@ -3512,7 +3647,7 @@ def field_stores_tab(sp):
                        file_name=f"tien_do_cua_hang_{stamp()}.xlsx", mime=XLSX_MIME, key="fld_dl_stores")
 
 
-def field_home(P, P_all, IV, label):
+def field_home(P, P_all, IV, label, G=None):
     me = USER.get("display_name") or USER["email"]
     if P.empty:
         st.info(f"Chưa có plan nào được giao cho {me} trong đợt {label}. Nếu bạn nghĩ đây là nhầm lẫn, báo Lead hoặc quản trị.")
@@ -3567,7 +3702,16 @@ def field_home(P, P_all, IV, label):
     if len(others):
         st.caption(f"Mystery/CAMPUS: {int(others['Hoàn thành'].sum())}/{len(others)} plan hoàn thành")
     my_e2m = {n_: USER["email"] for n_ in MY_NAMES}
-    t0, t1, t2, t3 = st.tabs(["🏬 Cửa hàng của tôi", "🔔 Việc cần xử lý", "📋 Tất cả plan của tôi", "🎤 Kết quả Plus của tôi"])
+    nviol = int(G.loc[G["Tình trạng"] == GAP_VIOL, "Mã cửa hàng"].nunique()) if G is not None and len(G) else 0
+    nwait = int(G.loc[G["Tình trạng"] == GAP_WAIT, "Mã cửa hàng"].nunique()) if G is not None and len(G) else 0
+    if nviol:
+        st.error(f"⏱️ {nviol} cửa hàng bạn up Lần 2 khi chưa đủ {GAP_DAYS} ngày sau Lần 1. Xem tab '⏱️ Khoảng cách L1–L2' và báo Lead.")
+    elif nwait:
+        st.info(f"⏱️ {nwait} cửa hàng chưa đến ngày được up Lần 2 (phải cách Lần 1 ít nhất {GAP_DAYS} ngày). Xem ngày được up ở tab '⏱️ Khoảng cách L1–L2'.")
+    t0, t1, t2, t3, t4 = st.tabs(["🏬 Cửa hàng của tôi", "🔔 Việc cần xử lý", "📋 Tất cả plan của tôi", "🎤 Kết quả Plus của tôi",
+                                  "⏱️ Khoảng cách L1–L2" + (f" ({nviol})" if nviol else "")])
+    with t4:
+        safe(tab_gap, G, "field")
     with t0:
         safe(field_stores_tab, sp)
     with t1:
@@ -5873,20 +6017,24 @@ def render_round(file_bytes, fname, label):
         if not IVc.empty and "field_name" in IVc.columns:
             IVc = IVc[IVc["field_name"].fillna("").apply(norm).isin(MY_NAMES)]
         wrong, low = split_notices(IVc)
-        bell(wrong, low, P[P["Quá hạn"]], pd.DataFrame(), pd.DataFrame(), f"{fname}|{label}|{ROLE}|{USER['email']}")
-        field_home(P, P_all, IVc, label)
+        G = gap_scope(round_gap_df(GAP_DAYS))
+        bell(wrong, low, P[P["Quá hạn"]], pd.DataFrame(), pd.DataFrame(), f"{fname}|{label}|{ROLE}|{USER['email']}", G)
+        field_home(P, P_all, IVc, label, G)
         return
     bundle = {**bundle, "P": P, "IV": IVc, "fb": file_bytes}
     wrong, low = split_notices(IVc)
     over = P[P["Quá hạn"]]
     resets = pd.DataFrame(pending_resets()) if IS_ADMIN else pd.DataFrame()
-    bell(wrong, low, over, unres, resets, f"{fname}|{label}|{ROLE}|{MY_LEAD}")
+    G = gap_scope(round_gap_df(GAP_DAYS))
+    gviol = G[G["Tình trạng"] == GAP_VIOL] if len(G) else pd.DataFrame()
+    n_gv = int(gviol["Mã cửa hàng"].nunique()) if len(gviol) else 0
+    bell(wrong, low, over, unres, resets, f"{fname}|{label}|{ROLE}|{MY_LEAD}", G)
     cps_m, dtv_m, my_m, ls = analyze(P, label, scope)
     camp = campus_matrix(P)
     l2 = label == "Lần 2"
     trade = P[P["Nghiệp vụ"] == "Trade"]
     _when = st.session_state.get(f"{'l2' if l2 else 'l1'}_saved")
-    plan = [("📊 Tổng quan", lambda: safe(tab_overview, P, cps_m, dtv_m, my_m, ls, label, len(wrong), len(low), len(over), len(unres), len(resets))),
+    plan = [("📊 Tổng quan", lambda: safe(tab_overview, P, cps_m, dtv_m, my_m, ls, label, len(wrong), len(low), len(over), len(unres), len(resets), n_gv)),
             ("🏬 CPS – 4 hạng mục", lambda: safe(tab_trade, cps_m, CPS_ITEMS, "CPS", "cps", int((trade["Hệ thống"] == "CPS").sum()), label))]
     if not l2:  # DTV, Mystery, CAMPUS chỉ có ở Lần 1
         plan.append(("🏪 DTV", lambda: safe(tab_trade, dtv_m, DTV_ITEMS, "DTV", "dtv", int((trade["Hệ thống"] == "DTV").sum()), label)))
@@ -5894,6 +6042,7 @@ def render_round(file_bytes, fname, label):
     if not l2:
         plan.append(("🕵️ Mystery", lambda: safe(tab_mystery, my_m, P, bundle["sheets"])))
         plan.append(("🎓 CAMPUS", lambda: safe(tab_campus, camp, P)))
+    plan.append((f"⏱️ Khoảng cách L1–L2" + (f" ({n_gv})" if n_gv else ""), lambda: safe(tab_gap, G, f"r{label}")))
     plan += [("🎤 Trả bài Plus", lambda: safe(tab_interviews, bundle["IV"])),
              ("⚠️ Bị từ chối", lambda: safe(tab_reject, P, file_bytes, f"{fname}" + (f", lưu lúc {_when}" if _when else ""))),
              ("👥 Nhân sự Field", lambda: safe(tab_field_staff, P)),
