@@ -14,6 +14,9 @@ import smtplib
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 from email.message import EmailMessage
 import unicodedata
 from pathlib import Path
@@ -27,7 +30,7 @@ import streamlit as st
 st.set_page_config(page_title="CellphoneS Audit Platform", page_icon="📱",
                    layout="wide", initial_sidebar_state="auto")
 
-APP_VERSION = "7.2.0"
+APP_VERSION = "7.4.0"
 CPS_ITEMS = ["Demo", "Tủ máy", "Vách/Đảo", "CellphoneS"]
 DTV_ITEMS = ["Trade Audit DTV"]
 PLUS_ITEMS = [f"Plus {i}" for i in range(1, 6)]
@@ -1027,7 +1030,7 @@ def dl_button(df, sheet, fname, key):
 # Danh sách nhân sự -> kiểm tra đối tượng phỏng vấn Plus
 # =====================================================================
 STAFF_FILE = find_file("nhan_su.csv")
-STAFF_COLS = ["id", "pos", "store", "status"]
+STAFF_COLS = ["id", "name", "pos", "store", "status"]
 DEFAULT_ALLOWED = "bán hàng, trưởng cửa hàng, quản lý cửa hàng, trợ lý cửa hàng, aio"
 
 
@@ -1059,11 +1062,12 @@ def parse_staff(file_bytes, name=""):
             continue
         c_st = _pick_col(r.columns, {"don vi cong tac", "ma cua hang"})
         c_sta = _pick_col(r.columns, {"trang thai lam viec", "trang thai cong viec"})
+        c_nm = _pick_col(r.columns, {"ho va ten", "ho ten", "ho va ten nhan vien", "ten nhan vien", "ho ten nhan vien", "nhan vien"})
 
         def col(c, r=r):
             return r[c].fillna("").astype(str).str.strip() if c else ""
 
-        frames.append(pd.DataFrame({"id": r[c_id].apply(norm_id), "pos": col(c_pos), "store": col(c_st), "status": col(c_sta)}))
+        frames.append(pd.DataFrame({"id": r[c_id].apply(norm_id), "name": col(c_nm), "pos": col(c_pos), "store": col(c_st), "status": col(c_sta)}))
     if not frames:
         return empty
     d = pd.concat(frames, ignore_index=True)
@@ -1086,16 +1090,36 @@ def load_default_staff(sig=""):
     return parse_staff(STAFF_FILE.read_bytes(), STAFF_FILE.name)
 
 
+NAME_OK, NAME_PART, NAME_BAD = "✅ Tên khớp MSNV", "⚠️ Tên ghi thiếu / khác một phần", "🚨 Tên KHÔNG khớp MSNV"
+
+
+def name_match(a, b):
+    """So tên ghi trong bài Plus (a) với tên theo MSNV trong danh sách nhân sự (b), không phân biệt dấu / hoa thường."""
+    na, nb = norm(a), norm(b)
+    if not na or not nb:
+        return ""
+    if na == nb:
+        return NAME_OK
+    ta, tb = na.split(), nb.split()
+    if ta[-1] == tb[-1] and (set(ta) <= set(tb) or set(tb) <= set(ta)):
+        return NAME_PART  # ví dụ ghi "Văn Lợi" hoặc thiếu họ
+    return NAME_BAD
+
+
 def check_audience(IV, staff, allowed_kw):
-    """Gắn cờ bài Plus sai đối tượng: MSNV không thuộc vị trí được phép phỏng vấn."""
+    """Gắn cờ bài Plus sai đối tượng (MSNV không thuộc vị trí được phép phỏng vấn)
+    và kiểm tra TÊN ghi trong bài có khớp với tên của MSNV theo danh sách tra cứu nhân sự không."""
     if IV is None or IV.empty:
         return IV
     d = IV.copy()
     d["Vị trí (nhân sự)"], d["Trạng thái làm việc"] = "", ""
     d["Kiểm tra đối tượng"], d["Sai đối tượng"] = "Chưa kiểm tra", False
+    d["Tên theo nhân sự"], d["Kiểm tra tên – MSNV"], d["Lệch tên/MSNV"], d["MSNV gợi ý theo tên"] = "", "Chưa kiểm tra", False, ""
     kws = [norm(k) for k in str(allowed_kw).split(",") if norm(k)]
     if staff is None or staff.empty or not kws:
         return d
+    if "name" not in staff.columns:
+        staff = staff.assign(name="")
     sm = staff.set_index("id")
     key = d["employee_id"].apply(norm_id)
     pos, stat = key.map(sm["pos"]), key.map(sm["status"])
@@ -1106,6 +1130,11 @@ def check_audience(IV, staff, allowed_kw):
         dk = key.str.replace(r"\D", "", regex=True).str.lstrip("0")
         pos = pos.where(~miss, dk.map(uniq["pos"]))
         stat = stat.where(~miss, dk.map(uniq["status"]))
+        sname_fb = dk.map(uniq["name"])
+    else:
+        sname_fb = pd.Series(np.nan, index=d.index)
+    sname = key.map(sm["name"])
+    sname = sname.where(sname.notna(), sname_fb).fillna("")
     known = pos.notna()
     ok = pos.apply(lambda p: isinstance(p, str) and any(k in norm(p) for k in kws))
     reason = pd.Series(np.select(
@@ -1115,7 +1144,26 @@ def check_audience(IV, staff, allowed_kw):
     d["Vị trí (nhân sự)"], d["Trạng thái làm việc"] = pos.fillna(""), stat.fillna("")
     d["Sai đối tượng"] = reason.ne("")
     d["Kiểm tra đối tượng"] = np.where(d["Sai đối tượng"], "🚨 SAI ĐỐI TƯỢNG – " + reason, "✅ Đúng đối tượng")
+    # --- tên trong bài so với tên theo MSNV ---
+    has_names = staff["name"].astype(str).str.strip().ne("").any()
+    res = [name_match(e, n) for e, n in zip(d["employee_name"], sname)]
+    d["Tên theo nhân sự"] = sname
+    d["Kiểm tra tên – MSNV"] = [r if r else ("Bài thiếu MSNV" if k == "" else "MSNV không có trong danh sách nhân sự" if not kn
+                                             else "Danh sách nhân sự chưa có cột họ tên" if not has_names else "Danh sách chưa ghi tên MSNV này")
+                                for r, k, kn in zip(res, key, known)]
+    d["Lệch tên/MSNV"] = [r == NAME_BAD for r in res]
+    if has_names:  # gợi ý MSNV đúng theo tên ghi trong bài (khi tên lệch hoặc MSNV không có trong danh sách)
+        byname = staff[staff["name"].astype(str).str.strip().ne("")].groupby(staff["name"].map(norm))["id"].agg(list)
+        need = d["Lệch tên/MSNV"] | (~known & key.ne(""))
+        d["MSNV gợi ý theo tên"] = [", ".join(byname.get(norm(e), [])[:3]) if nd else "" for e, nd in zip(d["employee_name"], need)]
     return d
+
+
+def name_table(x):
+    return pd.DataFrame({
+        "Lead": x["Lead"], "Mã cửa hàng": x["store_code"], "Plus": x["plus_item"], "MSNV trong bài": x["employee_id"],
+        "Tên ghi trong bài": x["employee_name"], "Tên theo danh sách nhân sự (của MSNV này)": x["Tên theo nhân sự"],
+        "Kết quả": x["Kiểm tra tên – MSNV"], "MSNV gợi ý theo tên": x["MSNV gợi ý theo tên"], "Người chấm (Field)": x["field_name"]})
 
 
 def alert_table(alerts):
@@ -1137,6 +1185,12 @@ def low_table(low):
         "Người chấm (Field)": low["field_name"]}).sort_values("% điểm")
 
 
+def names_bad(IVc):
+    if IVc is None or IVc.empty or "Lệch tên/MSNV" not in IVc.columns:
+        return pd.DataFrame()
+    return IVc[IVc["Lệch tên/MSNV"].astype(bool)]
+
+
 def split_notices(IVc):
     """Tách thông báo: bài sai đối tượng và nhân viên phỏng vấn dưới ngưỡng cần follow."""
     if IVc is None or IVc.empty:
@@ -1147,8 +1201,9 @@ def split_notices(IVc):
     return wrong, low
 
 
-def _notices_body(wrong, low, over, unres, resets, gap=None):
+def _notices_body(wrong, low, over, unres, resets, gap=None, namebad=None):
     gap = gap if gap is not None else pd.DataFrame()
+    namebad = namebad if namebad is not None else pd.DataFrame()
     gviol = gap[gap["Tình trạng"] == GAP_VIOL] if len(gap) else gap
     gwait = gap[gap["Tình trạng"] == GAP_WAIT] if len(gap) else gap
     parts = []
@@ -1161,6 +1216,8 @@ def _notices_body(wrong, low, over, unres, resets, gap=None):
         parts.append((f"🧭 Chưa rõ Lead ({len(unres)})", "unres"))
     if len(over):
         parts.append((f"⏰ Quá hạn bổ sung ({len(over)})", "over"))
+    if len(namebad):
+        parts.append((f"🪪 Tên ≠ MSNV ({len(namebad)})", "name"))
     if len(wrong):
         parts.append((f"🚨 Sai đối tượng ({len(wrong)})", "wrong"))
     if len(low):
@@ -1198,6 +1255,12 @@ def _notices_body(wrong, low, over, unres, resets, gap=None):
                     show_df(gwait[cw], height=min(60 + 36 * len(gwait), 280))
                 dl_button(gap_view(pd.concat([gviol, gwait])), "Khoang_cach_L1_L2", f"Khoang_cach_{GAP_DAYS}_ngay_L1_L2_{stamp()}.xlsx", "dl_gap_dialog")
                 st.caption("Xem đầy đủ ở tab '⏱️ Khoảng cách L1–L2'.")
+            elif kind == "name":
+                st.error(f"🪪 {len(namebad)} bài Plus có TÊN nhân viên ghi trong bài KHÔNG khớp với tên của MSNV theo danh sách tra cứu nhân sự. "
+                         "Field kiểm tra lại MSNV / tên đã điền trên hệ thống.")
+                t = name_table(namebad)
+                show_df(t, height=min(60 + 36 * len(t), 320))
+                dl_button(t, "Ten_khong_khop_MSNV", f"Plus_ten_khong_khop_MSNV_{stamp()}.xlsx", "dl_name_dialog")
             elif kind == "wrong":
                 st.error(f"🚨 {len(wrong)} bài Plus phỏng vấn SAI ĐỐI TƯỢNG. Chỉ nhận bài của nhân viên bán hàng, "
                          "trưởng/quản lý cửa hàng, trợ lý cửa hàng và các vị trí AIO.")
@@ -1215,32 +1278,33 @@ def _notices_body(wrong, low, over, unres, resets, gap=None):
 show_notices = _dialog("🔔 Thông báo cần xử lý", width="large")(_notices_body) if _dialog else None
 
 
-def bell(wrong, low, over, unres, resets, tag, gap=None):
+def bell(wrong, low, over, unres, resets, tag, gap=None, namebad=None):
     """Chuông thông báo (góc trên bên phải). Đỏ nhấp nháy khi có việc khẩn (chưa rõ Lead, quá hạn bổ sung, sai đối tượng),
     cam khi chỉ có nhân viên dưới ngưỡng cần follow. Mỗi người chỉ thấy phần liên quan; admin thấy toàn bộ.
     Tự bật popup 1 lần khi có thông báo mới."""
     gap = gap if gap is not None else pd.DataFrame()
     nst = (lambda k: int(gap.loc[gap["Tình trạng"] == k, "Mã cửa hàng"].nunique()) if len(gap) else 0)
+    namebad = namebad if namebad is not None else pd.DataFrame()
     n = {"reset": len(resets), "unres": len(unres), "over": len(over), "gap": nst(GAP_VIOL), "gapw": nst(GAP_WAIT),
-         "wrong": len(wrong), "low": len(low)}
+         "name": len(namebad), "wrong": len(wrong), "low": len(low)}
     total = sum(n.values())
     txt = {"reset": f"{n['reset']} yêu cầu mật khẩu", "unres": f"{n['unres']} chưa rõ Lead", "over": f"{n['over']} quá hạn bổ sung",
            "gap": f"{n['gap']} chưa đủ {GAP_DAYS} ngày L1–L2", "gapw": f"{n['gapw']} chưa đến ngày up L2",
-           "wrong": f"{n['wrong']} sai đối tượng", "low": f"{n['low']} dưới {THR}%"}
-    parts = [txt[k] for k in ("reset", "unres", "over", "gap", "gapw", "wrong", "low") if n[k]]
+           "name": f"{n['name']} tên ≠ MSNV", "wrong": f"{n['wrong']} sai đối tượng", "low": f"{n['low']} dưới {THR}%"}
+    parts = [txt[k] for k in ("reset", "unres", "over", "gap", "gapw", "name", "wrong", "low") if n[k]]
     label = "🔔 Không có thông báo" if not total else ("🔔 " + " · ".join(parts) if len(parts) <= 2 else f"🔔 {total} thông báo")
-    urgent = n["reset"] or n["unres"] or n["over"] or n["gap"] or n["wrong"]
+    urgent = n["reset"] or n["unres"] or n["over"] or n["gap"] or n["name"] or n["wrong"]
     clicked = st.button(label, key="bell_alert" if urgent else "bell_warn" if (n["low"] or n["gapw"]) else "bell_ok",
                         help="; ".join(parts) if parts else "Không có thông báo")
-    sig = f"{tag}|{n['reset']}|{n['unres']}|{n['over']}|{n['gap']}|{n['gapw']}|{n['wrong']}|{n['low']}"
+    sig = f"{tag}|{n['reset']}|{n['unres']}|{n['over']}|{n['gap']}|{n['gapw']}|{n['name']}|{n['wrong']}|{n['low']}"
     auto = total > 0 and st.session_state.get("bell_seen") != sig
     if auto:
         st.session_state["bell_seen"] = sig
     if total and (clicked or auto):
         if show_notices:
-            show_notices(wrong, low, over, unres, resets, gap)
+            show_notices(wrong, low, over, unres, resets, gap, namebad)
         else:
-            _notices_body(wrong, low, over, unres, resets, gap)
+            _notices_body(wrong, low, over, unres, resets, gap, namebad)
 
 
 # =====================================================================
@@ -1409,6 +1473,189 @@ def verify_login(email, pw):
     return None, "Sai tài khoản hoặc mật khẩu."
 
 
+# =====================================================================
+# Lưu trữ bền vững trên GitHub (repo Private riêng).
+# Streamlit Cloud xóa thư mục data/ mỗi lần app khởi động lại (ngủ, commit code, reboot) -> mật khẩu đã đổi, yêu cầu,
+# kỳ lương... bị mất. Khi có Secrets [github_store], mỗi lần ghi file app tự đẩy bản sao lên repo dữ liệu và khi khởi động
+# lại thì tự tải về. Dùng repo RIÊNG để việc lưu không làm app khởi động lại.
+# =====================================================================
+GH_FILES = {"users_live.csv", "login_log.json", "reset_requests.json", "requests.json", "reject_history.json",
+            "store_lead_override.csv", "salary_periods.json", "salary_config.json", "salary_roster.csv", ".emergency_done",
+            "raw_l1.xlsx", "raw_l2.xlsx", "nhan_su_upload.xlsx", "nhan_su_upload.xls", "nhan_su_upload.csv"}
+GH_MIN_GAP = {"login_log.json": 600}  # nhật ký đăng nhập: gom lại, tối đa 10 phút lưu 1 lần
+GH_MAX_BYTES = 90 * 1024 * 1024       # giới hạn của GitHub cho 1 file qua API
+
+
+def gh_cfg():
+    try:
+        c = st.secrets.get("github_store", None)
+        c = dict(c) if c else None
+    except Exception:  # noqa: BLE001
+        return None
+    if not c or not c.get("token") or not c.get("repo"):
+        return None
+    c.setdefault("branch", "main")
+    return c
+
+
+GH = gh_cfg()
+
+
+def _gh_req(cfg, method, name, body=None, accept="application/vnd.github+json", timeout=120):
+    url = f"https://api.github.com/repos/{cfg['repo']}/contents/{urllib.parse.quote(name)}"
+    if method == "GET":
+        url += f"?ref={urllib.parse.quote(cfg['branch'])}"
+    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, method=method, headers={
+        "Authorization": f"Bearer {cfg['token']}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "cellphones-audit-dashboard", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception as e:  # noqa: BLE001
+        return 0, str(e).encode()
+
+
+@st.cache_resource
+def _gh_state():
+    return {"lock": threading.Lock(), "pending": {}, "last": {}, "sha": {}, "hash": {}, "err": "", "ok_at": "", "thread": None,
+            "restored": False, "restore_msg": ""}
+
+
+def _gh_sha(cfg, S, name):
+    if name in S["sha"]:
+        return S["sha"][name]
+    code, body = _gh_req(cfg, "GET", name)
+    if code == 200:
+        S["sha"][name] = json.loads(body).get("sha")
+        return S["sha"][name]
+    return None
+
+
+def _gh_push(cfg, S, name, data):
+    """Đẩy (hoặc xóa khi data=None) một file lên repo dữ liệu. Trả về thông báo lỗi ('' nếu thành công)."""
+    for attempt in range(2):
+        sha = _gh_sha(cfg, S, name)
+        if data is None:
+            if not sha:
+                return ""
+            code, body = _gh_req(cfg, "DELETE", name, {"message": f"Xóa {name}", "sha": sha, "branch": cfg["branch"]})
+            if code in (200, 404):
+                S["sha"].pop(name, None)
+                return ""
+        else:
+            if len(data) > GH_MAX_BYTES:
+                return f"{name} lớn hơn {GH_MAX_BYTES // 1024 // 1024}MB nên không lưu được lên GitHub (sau khi app khởi động lại cần nạp lại)."
+            payload = {"message": f"Cập nhật {name}", "content": base64.b64encode(data).decode(), "branch": cfg["branch"]}
+            if sha:
+                payload["sha"] = sha
+            code, body = _gh_req(cfg, "PUT", name, payload, timeout=600)
+            if code in (200, 201):
+                S["sha"][name] = json.loads(body)["content"]["sha"]
+                return ""
+        if code in (409, 422) and attempt == 0:  # sha cũ -> lấy lại rồi thử lần nữa
+            S["sha"].pop(name, None)
+            continue
+        msg = body.decode("utf-8", "ignore")[:200]
+        if code in (401, 403):
+            return f"GitHub từ chối quyền ghi ({code}): kiểm tra token trong Secrets [github_store] còn hạn và có quyền Contents: Read and write."
+        if code == 404:
+            return "Không tìm thấy repo dữ liệu: kiểm tra 'repo' trong Secrets [github_store] (dạng tên-tài-khoản/tên-repo)."
+        return f"Lỗi lưu {name} lên GitHub ({code}): {msg}"
+    return f"Lỗi lưu {name} lên GitHub."
+
+
+def _gh_worker(cfg, S, data_dir):
+    while True:
+        time.sleep(3)
+        with S["lock"]:
+            items = list(S["pending"].items())
+        for name, ver in items:
+            if time.time() - S["last"].get(name, 0) < GH_MIN_GAP.get(name, 2):
+                continue
+            p = data_dir / name
+            try:
+                data = p.read_bytes() if p.exists() else None
+                h = hashlib.sha1(data).hexdigest() if data is not None else "deleted"
+                err = "" if S["hash"].get(name) == h else _gh_push(cfg, S, name, data)
+                if not err:
+                    S["hash"][name] = h
+            except Exception as e:  # noqa: BLE001
+                err = f"Lỗi lưu {name}: {e}"
+            S["last"][name] = time.time()
+            with S["lock"]:
+                if S["pending"].get(name) == ver:  # trong lúc đẩy không có bản mới hơn
+                    S["pending"].pop(name, None)
+                S["err"] = err or ("" if S["err"].startswith(f"Lỗi lưu {name}") or name in S["err"] else S["err"])
+                if not err:
+                    S["ok_at"] = _now_iso()
+
+
+def persist(path):
+    """Gọi sau mỗi lần ghi / xóa file dữ liệu: đưa vào hàng đợi lưu lên GitHub (chạy nền, không làm chậm màn hình)."""
+    if not GH:
+        return
+    name = Path(path).name
+    if name not in GH_FILES:
+        return
+    S = _gh_state()
+    with S["lock"]:
+        S["pending"][name] = time.time()
+        if S["thread"] is None or not S["thread"].is_alive():
+            S["thread"] = threading.Thread(target=_gh_worker, args=(dict(GH), S, DATA_DIR), daemon=True)
+            S["thread"].start()
+
+
+def gh_restore():
+    """Lần chạy đầu tiên sau khi app khởi động: tải dữ liệu đã lưu trên GitHub về thư mục data/."""
+    if not GH:
+        return
+    S = _gh_state()
+    with S["lock"]:
+        if S["restored"]:
+            return
+        S["restored"] = True
+    code, body = _gh_req(GH, "GET", "")
+    if code == 404 or (code == 200 and body.strip() in (b"[]", b"")):
+        S["restore_msg"] = "Repo dữ liệu còn trống: dữ liệu sẽ được lưu từ lần ghi đầu tiên."
+        return
+    if code != 200:
+        S["err"] = f"Không đọc được repo dữ liệu GitHub ({code}). Kiểm tra Secrets [github_store]."
+        return
+    items = [it for it in json.loads(body) if isinstance(it, dict) and it.get("type") == "file" and it.get("name") in GH_FILES]
+    DATA_DIR.mkdir(exist_ok=True)
+    n = 0
+    with st.spinner("Đang tải dữ liệu đã lưu (tài khoản, mật khẩu, kỳ lương, raw…) từ GitHub..."):
+        for it in items:
+            S["sha"][it["name"]] = it.get("sha")
+            p = DATA_DIR / it["name"]
+            if p.exists():
+                continue
+            c2, raw = _gh_req(GH, "GET", it["name"], accept="application/vnd.github.raw", timeout=600)
+            if c2 == 200:
+                S["hash"][it["name"]] = hashlib.sha1(raw).hexdigest()
+                tmp = p.with_suffix(p.suffix + ".dl")
+                tmp.write_bytes(raw)
+                tmp.replace(p)
+                n += 1
+            else:
+                S["err"] = f"Không tải được {it['name']} từ GitHub ({c2})."
+    S["restore_msg"] = f"Đã khôi phục {n} file từ GitHub lúc {_now_iso()}."
+
+
+def gh_status():
+    """(loại chip, nội dung) để hiện trạng thái lưu trữ ở thanh bên cho Quản trị."""
+    if not GH:
+        return "warn", "⚠️ Chưa bật lưu trữ GitHub: mật khẩu đã đổi và dữ liệu sẽ mất khi app khởi động lại"
+    S = _gh_state()
+    if S["err"]:
+        return "warn", "⚠️ Lưu trữ GitHub: " + S["err"]
+    if S["pending"]:
+        return "dark", f"💾 Đang lưu {len(S['pending'])} file lên GitHub…"
+    return "ok", "💾 Đã lưu trên GitHub" + (f" · {fmt_ts(S['ok_at'])}" if S["ok_at"] else "")
+
+
 LOGIN_FILE = DATA_DIR / "login_log.json"
 ONLINE_MIN = 15  # coi là "đang online" nếu có hoạt động trong ngần này phút
 
@@ -1434,6 +1681,7 @@ def _save_login_log(d):
     tmp = LOGIN_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(d, ensure_ascii=False), "utf-8")
     tmp.replace(LOGIN_FILE)
+    persist(LOGIN_FILE)
 
 
 def record_login(email, role=""):
@@ -1535,6 +1783,7 @@ def save_users(df):
         tmp = USERS_LIVE.with_suffix(".tmp")
         df[USER_SAVE_COLS].to_csv(tmp, index=False, encoding="utf-8")
         tmp.replace(USERS_LIVE)
+        persist(USERS_LIVE)
 
 
 def gen_code(n=8):
@@ -1566,6 +1815,7 @@ def _save_resets(items):
     tmp = RESET_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(items[-500:], ensure_ascii=False), "utf-8")
     tmp.replace(RESET_FILE)
+    persist(RESET_FILE)
 
 
 def pending_resets():
@@ -1789,9 +2039,11 @@ def emergency_reset():
     save_users(users)
     DATA_DIR.mkdir(exist_ok=True)
     marker.write_text(sig)
+    persist(marker)
 
 
 # Cấu hình [emergency] đặt trong Streamlit Secrets (Manage app → Settings → Secrets), KHÔNG viết vào file này.
+gh_restore()  # tải dữ liệu đã lưu trên GitHub về trước khi đọc tài khoản
 emergency_reset()
 AUTH_ON = True  # luôn bật đăng nhập (không còn chế độ mở)
 if AUTH_ON:
@@ -1845,6 +2097,7 @@ def _save_requests(items):
     tmp = REQ_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(items, ensure_ascii=False, indent=1), "utf-8")
     tmp.replace(REQ_FILE)
+    persist(REQ_FILE)
 
 
 def add_requests(new_items):
@@ -2123,6 +2376,7 @@ def _save_rej_hist(h):
     tmp = REJ_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(h, ensure_ascii=False), "utf-8")
     tmp.replace(REJ_FILE)
+    persist(REJ_FILE)
 
 
 def update_reject_history(P):
@@ -2227,6 +2481,7 @@ def save_store_overrides(rows, by=""):
         tmp = STORE_OVR_LIVE.with_suffix(".tmp")
         out.to_csv(tmp, index=False, encoding="utf-8")
         tmp.replace(STORE_OVR_LIVE)
+        persist(STORE_OVR_LIVE)
 
 
 def apply_store_overrides(stores, ovr, campus_kw="CAMPUS"):
@@ -2265,6 +2520,7 @@ def save_raw(pre, data):
         for ext in ("xlsx", "xls"):
             (DATA_DIR / f"raw_{pre}.{ext}").unlink(missing_ok=True)
         (DATA_DIR / f"raw_{pre}.xlsx").write_bytes(data)
+        persist(DATA_DIR / f"raw_{pre}.xlsx")
         return True
     except OSError:
         return False
@@ -2362,23 +2618,36 @@ with st.sidebar:
         DATA_DIR.mkdir(exist_ok=True)
     except OSError:
         pass
-    if u4:
+    _u4_target = DATA_DIR / f"nhan_su_upload{Path(u4.name).suffix.lower()}" if u4 else None
+    if u4 and not (_u4_target.exists() and _u4_target.read_bytes() == u4.getvalue()):
         try:
             for ext in (".xlsx", ".xls", ".csv"):
-                (DATA_DIR / f"nhan_su_upload{ext}").unlink(missing_ok=True)
+                if (DATA_DIR / f"nhan_su_upload{ext}").exists():
+                    (DATA_DIR / f"nhan_su_upload{ext}").unlink(missing_ok=True)
+                    persist(DATA_DIR / f"nhan_su_upload{ext}")  # xóa bản cũ trên GitHub
             (DATA_DIR / f"nhan_su_upload{Path(u4.name).suffix.lower()}").write_bytes(u4.getvalue())
+            persist(DATA_DIR / f"nhan_su_upload{Path(u4.name).suffix.lower()}")
         except OSError:
             pass
     _sp = next((p for ext in (".xlsx", ".xls", ".csv") if (p := DATA_DIR / f"nhan_su_upload{ext}").exists()), None)
     staff = parse_staff(_sp.read_bytes(), _sp.name) if _sp else pd.DataFrame(columns=STAFF_COLS)
+    staff_src = (f"file nạp lúc {pd.Timestamp(_sp.stat().st_mtime, unit='s', tz='UTC').tz_convert('Asia/Ho_Chi_Minh'):%d/%m %H:%M}"
+                 if _sp is not None and not staff.empty else "")
     if staff.empty:
         staff = load_default_staff(staff_signature())
+        staff_src = "nhan_su.csv trên GitHub" if len(staff) else ""
     FLAGS_OK = (not stores.empty) and bool((stores["Mystery"] == "Có").any())
     st.markdown(chip(f"DS cửa hàng: {len(stores)} shop ({'file đã nạp' if u3 and stores is not default_stores else store_src})"
                      if len(stores) else "⚠️ Thiếu danh sách cửa hàng",
                      "dark" if len(stores) else "warn"), unsafe_allow_html=True)
-    st.markdown(chip(f"Danh sách nhân sự: {len(staff):,} người" if len(staff) else "⚠️ Chưa có danh sách nhân sự (nhan_su.csv)",
+    st.markdown(chip(f"Danh sách nhân sự: {len(staff):,} người · {staff_src}" if len(staff) else "⚠️ Chưa có danh sách nhân sự (nhan_su.csv)",
                      "dark" if len(staff) else "warn"), unsafe_allow_html=True)
+    if IS_ADMIN:
+        _gk, _gt = gh_status()
+        st.markdown(chip(_gt, _gk), unsafe_allow_html=True)
+        _rm = _gh_state()["restore_msg"] if GH else ""
+        if _rm:
+            st.caption(_rm)
     if len(stores) and not FLAGS_OK:
         st.markdown(chip("⚠️ store_master.csv là bản cũ (thiếu cột Mystery/L2)", "warn"), unsafe_allow_html=True)
 
@@ -2838,6 +3107,24 @@ def tab_interviews(IV):
         dl_button(wt, "Sai_doi_tuong", "Bai_Plus_sai_doi_tuong.xlsx", "dl_wrong_tab")
     elif d["Kiểm tra đối tượng"].eq("Chưa kiểm tra").all():
         st.warning("Chưa kiểm tra được đối tượng phỏng vấn vì chưa có danh sách nhân sự (nhan_su.csv).")
+    if "Kiểm tra tên – MSNV" in d.columns:
+        nb, npart = d[d["Lệch tên/MSNV"].astype(bool)], d[d["Kiểm tra tên – MSNV"].eq(NAME_PART)]
+        section("Kiểm tra tên và MSNV theo danh sách tra cứu nhân sự",
+                "So tên nhân viên ghi trong bài Plus với tên của MSNV đó trong danh sách nhân sự (không phân biệt dấu, hoa thường)")
+        if d["Kiểm tra tên – MSNV"].eq("Danh sách nhân sự chưa có cột họ tên").all():
+            st.warning("File danh sách nhân sự đang dùng chưa có cột họ tên nên chưa so được tên. Nạp file tra cứu nhân sự có cột "
+                       "'Họ và tên' ở mục ⚙️ Thiết lập.")
+        elif len(nb) or len(npart):
+            if len(nb):
+                st.error(f"🪪 {len(nb)} bài có tên KHÔNG khớp MSNV: có thể Field điền sai MSNV hoặc sai tên. Cột 'MSNV gợi ý theo tên' "
+                         "cho biết MSNV đúng nếu tìm thấy tên trong danh sách.")
+            if len(npart):
+                st.caption(f"⚠️ {len(npart)} bài ghi tên thiếu / khác một phần (ví dụ thiếu họ) nhưng cùng tên gọi: nên kiểm tra thêm.")
+            nt = name_table(pd.concat([nb, npart]))
+            show_df(nt, height=min(80 + 36 * len(nt), 360))
+            dl_button(nt, "Ten_vs_MSNV", f"Plus_kiem_tra_ten_MSNV_{stamp()}.xlsx", "dl_name_tab")
+        else:
+            st.success("Tên nhân viên trong các bài Plus đều khớp với MSNV theo danh sách nhân sự.")
 
     kq = np.where(d["Kết luận"].eq("ĐẠT"), "Đạt",
                   np.where(d["Kết luận"].str.startswith("CHƯA ĐẠT"), f"Chưa đạt (<{THR}%)", "Chưa có điểm"))
@@ -2955,6 +3242,9 @@ def tab_validation(P, bundle, label):
               ("Số cửa hàng được gắn cờ Mystery (cần = 125)", n_flag if n_flag else "THIẾU – cần upload store_master.csv bản mới"),
               ("Số cửa hàng trong danh sách Lần 2 của Excel (= 174; cửa hàng nào có plan Lần 2 trong raw vẫn được hiện thêm)", n_l2 if n_l2 else "THIẾU – cần upload store_master.csv bản mới"),
               ("Số nhân sự trong danh sách nhân sự", len(staff) if len(staff) else "THIẾU – cần file nhan_su.csv"),
+              ("Số nhân sự có họ tên (để so tên – MSNV bài Plus)", int(staff["name"].astype(str).str.strip().ne("").sum())
+               if "name" in staff.columns and len(staff) else "THIẾU – file nhân sự chưa có cột họ tên"),
+              ("Số bài Plus tên không khớp MSNV", int(bundle["IV"]["Lệch tên/MSNV"].sum()) if "Lệch tên/MSNV" in bundle["IV"].columns else "Chưa kiểm tra"),
               ("Số bài Plus sai đối tượng", int(bundle["IV"]["Sai đối tượng"].sum())
                if "Sai đối tượng" in bundle["IV"].columns else "Chưa kiểm tra"),
               ("Plan chưa nhận diện được hạng mục", int(P["Hạng mục"].isin(["Trade khác", "Plus ?"]).sum())),
@@ -3811,7 +4101,10 @@ def tab_accounts(P):
     st.info("Đang dùng bản chỉnh sửa lưu trên máy chủ." if src is USERS_LIVE else
             "Đang dùng file users.csv trên GitHub. Khi bạn bấm Lưu, thay đổi được lưu trên máy chủ và có hiệu lực ngay." if src is not None else
             "Đang dùng danh sách tài khoản tích hợp sẵn trong app (chưa thấy users.csv trên GitHub). Khi bạn bấm Lưu, thay đổi được lưu trên máy chủ và có hiệu lực ngay.")
-    st.warning("Bản chỉnh sửa lưu trên máy chủ sẽ mất khi app khởi động lại. Sau khi sửa xong, bấm **Tải users.csv** "
+    if GH:
+        st.success("💾 Tài khoản và mật khẩu được tự lưu sang repo dữ liệu GitHub, không mất khi app khởi động lại.")
+    else:
+        st.warning("Bản chỉnh sửa lưu trên máy chủ sẽ mất khi app khởi động lại. Sau khi sửa xong, bấm **Tải users.csv** "
                "bên dưới và upload lên GitHub (ghi đè users.csv) để giữ lâu dài.")
     fields = ["hash", "active", "role", "lead", "field_names", "display_name"]
     base_t = {r["key"]: tuple(r[c] for c in fields) for _, r in base_users().iterrows()}
@@ -3819,7 +4112,7 @@ def tab_accounts(P):
     changed = [k for k, v in cur_t.items() if base_t.get(k) != v] + [k for k in base_t if k not in cur_t]
     n_locked = int((users["active"] == "0").sum())
     st.caption(f"Tổng {len(users)} tài khoản · {len(users) - n_locked} đang hoạt động · {n_locked} đã khóa")
-    if changed:
+    if changed and not GH:
         st.error(f"{len(changed)} tài khoản đang có mật khẩu/thông tin/trạng thái khác bản gốc trên GitHub (do nhân viên tự đổi mật khẩu hoặc admin chỉnh sửa). "
                  "Các thay đổi này **mất khi app khởi động lại**: hãy bấm **📥 Tải users.csv hiện tại** ở dưới rồi upload ghi đè `users.csv` lên GitHub.")
     msg = st.session_state.pop("acct_msg", None)
@@ -4255,7 +4548,7 @@ def tab_routing(P, unres):
     c[1].metric("Đã gán Lead", len(st_tbl) - n_unassigned)
     c[2].metric("Chưa xác định rõ Lead", len(unres))
     c[3].metric("Admin đã phân luồng thủ công", len(ovr))
-    if not len(ovr) == 0 and STORE_OVR_LIVE.exists():
+    if not GH and not len(ovr) == 0 and STORE_OVR_LIVE.exists():
         st.warning("Phân luồng thủ công đang lưu trên máy chủ, **mất khi app khởi động lại**. Bấm **📥 Tải store_lead_override.csv** "
                    "ở cuối trang rồi upload lên GitHub (cùng thư mục với app.py) để giữ lâu dài.")
     sd = store_file_diff()
@@ -4409,6 +4702,7 @@ def sal_save(cfg):
         tmp = SAL_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), "utf-8")
         tmp.replace(SAL_FILE)
+        persist(SAL_FILE)
 
 
 def prov_of_code(code, hi=None):
@@ -4535,6 +4829,7 @@ def roster_save(df):
         tmp = ROSTER_LIVE.with_suffix(".tmp")
         df[ROSTER_COLS].to_csv(tmp, index=False, encoding="utf-8")
         tmp.replace(ROSTER_LIVE)
+        persist(ROSTER_LIVE)
 
 
 def _clean_roster(df):
@@ -4603,6 +4898,7 @@ def per_save(d):
         tmp = PER_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(d, ensure_ascii=False), "utf-8")
         tmp.replace(PER_FILE)
+        persist(PER_FILE)
 
 
 def per_label(k):
@@ -6018,7 +6314,7 @@ def render_round(file_bytes, fname, label):
             IVc = IVc[IVc["field_name"].fillna("").apply(norm).isin(MY_NAMES)]
         wrong, low = split_notices(IVc)
         G = gap_scope(round_gap_df(GAP_DAYS))
-        bell(wrong, low, P[P["Quá hạn"]], pd.DataFrame(), pd.DataFrame(), f"{fname}|{label}|{ROLE}|{USER['email']}", G)
+        bell(wrong, low, P[P["Quá hạn"]], pd.DataFrame(), pd.DataFrame(), f"{fname}|{label}|{ROLE}|{USER['email']}", G, names_bad(IVc))
         field_home(P, P_all, IVc, label, G)
         return
     bundle = {**bundle, "P": P, "IV": IVc, "fb": file_bytes}
@@ -6028,7 +6324,7 @@ def render_round(file_bytes, fname, label):
     G = gap_scope(round_gap_df(GAP_DAYS))
     gviol = G[G["Tình trạng"] == GAP_VIOL] if len(G) else pd.DataFrame()
     n_gv = int(gviol["Mã cửa hàng"].nunique()) if len(gviol) else 0
-    bell(wrong, low, over, unres, resets, f"{fname}|{label}|{ROLE}|{MY_LEAD}", G)
+    bell(wrong, low, over, unres, resets, f"{fname}|{label}|{ROLE}|{MY_LEAD}", G, names_bad(IVc))
     cps_m, dtv_m, my_m, ls = analyze(P, label, scope)
     camp = campus_matrix(P)
     l2 = label == "Lần 2"
