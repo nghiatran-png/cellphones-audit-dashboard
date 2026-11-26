@@ -30,7 +30,7 @@ import streamlit as st
 st.set_page_config(page_title="CellphoneS Audit Platform", page_icon="📱",
                    layout="wide", initial_sidebar_state="auto")
 
-APP_VERSION = "7.4.0"
+APP_VERSION = "7.4.1"
 CPS_ITEMS = ["Demo", "Tủ máy", "Vách/Đảo", "CellphoneS"]
 DTV_ITEMS = ["Trade Audit DTV"]
 PLUS_ITEMS = [f"Plus {i}" for i in range(1, 6)]
@@ -6385,6 +6385,9 @@ else:
     pre, label = ("l1", "Lần 1") if view == "📌 LẦN 1" else ("l2", "Lần 2")
     b = st.session_state.get(f"{pre}_bytes")
     if b is None:
-        welcome(label) if IS_ADMIN else st.info(f"Chưa có dữ liệu đợt {label}. Liên hệ quản trị để cập nhật dữ liệu.")
+        if IS_ADMIN:
+            welcome(label)
+        else:
+            st.info(f"Chưa có dữ liệu đợt {label}. Liên hệ quản trị để cập nhật dữ liệu.")
     else:
         render_round(b, st.session_state.get(f"{pre}_name"), label)
