@@ -30,7 +30,7 @@ import streamlit as st
 st.set_page_config(page_title="CellphoneS Audit Platform", page_icon="📱",
                    layout="wide", initial_sidebar_state="auto")
 
-APP_VERSION = "7.4.1"
+APP_VERSION = "7.5.0"
 CPS_ITEMS = ["Demo", "Tủ máy", "Vách/Đảo", "CellphoneS"]
 DTV_ITEMS = ["Trade Audit DTV"]
 PLUS_ITEMS = [f"Plus {i}" for i in range(1, 6)]
@@ -1501,6 +1501,29 @@ def gh_cfg():
 GH = gh_cfg()
 
 
+def app_cfg():
+    try:
+        c = st.secrets.get("app", None)
+        return dict(c) if c else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+_APP = app_cfg()
+MODE = "payroll" if str(_APP.get("mode", "")).strip().lower() in ("payroll", "luong", "lương") else "dashboard"
+PAYROLL_URL = str(_APP.get("payroll_url", "") or "").strip()      # khai báo ở app dashboard khi đã có app tính lương riêng
+DASHBOARD_URL = str(_APP.get("dashboard_url", "") or "").strip()  # khai báo ở app tính lương để dẫn về dashboard
+SALARY_FILES = {"salary_periods.json", "salary_config.json", "salary_roster.csv"}
+
+
+def gh_owned(name):
+    """Mỗi loại dữ liệu chỉ do MỘT app ghi: app tính lương ghi kỳ lương; dashboard ghi phần còn lại
+    (và cả kỳ lương nếu chưa có app tính lương riêng). App kia chỉ đọc và tự cập nhật."""
+    if MODE == "payroll":
+        return name in SALARY_FILES
+    return not (PAYROLL_URL and name in SALARY_FILES)
+
+
 def _gh_req(cfg, method, name, body=None, accept="application/vnd.github+json", timeout=120):
     url = f"https://api.github.com/repos/{cfg['repo']}/contents/{urllib.parse.quote(name)}"
     if method == "GET":
@@ -1574,7 +1597,7 @@ def _gh_worker(cfg, S, data_dir):
         for name, ver in items:
             if time.time() - S["last"].get(name, 0) < GH_MIN_GAP.get(name, 2):
                 continue
-            p = data_dir / name
+            p = S.get("data_dir", data_dir) / name
             try:
                 data = p.read_bytes() if p.exists() else None
                 h = hashlib.sha1(data).hexdigest() if data is not None else "deleted"
@@ -1597,10 +1620,11 @@ def persist(path):
     if not GH:
         return
     name = Path(path).name
-    if name not in GH_FILES:
+    if name not in GH_FILES or not gh_owned(name):
         return
     S = _gh_state()
     with S["lock"]:
+        S["data_dir"] = DATA_DIR
         S["pending"][name] = time.time()
         if S["thread"] is None or not S["thread"].is_alive():
             S["thread"] = threading.Thread(target=_gh_worker, args=(dict(GH), S, DATA_DIR), daemon=True)
@@ -1642,6 +1666,43 @@ def gh_restore():
             else:
                 S["err"] = f"Không tải được {it['name']} từ GitHub ({c2})."
     S["restore_msg"] = f"Đã khôi phục {n} file từ GitHub lúc {_now_iso()}."
+
+
+def gh_sync(every=60):
+    """Tải về các file do app KIA ghi khi trên GitHub có bản mới (tối đa mỗi `every` giây một lần)."""
+    if not GH:
+        return
+    S = _gh_state()
+    if time.time() - S.get("sync_at", 0) < every:
+        return
+    S["sync_at"] = time.time()
+    code, body = _gh_req(GH, "GET", "", timeout=30)
+    if code != 200:
+        return
+    try:
+        items = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return
+    for it in items:
+        nm = it.get("name") if isinstance(it, dict) else None
+        if nm not in GH_FILES or gh_owned(nm) or it.get("type") != "file":
+            continue
+        p = DATA_DIR / nm
+        if S["sha"].get(nm) == it.get("sha") and p.exists():
+            continue
+        c2, raw = _gh_req(GH, "GET", nm, accept="application/vnd.github.raw", timeout=600)
+        if c2 == 200:
+            DATA_DIR.mkdir(exist_ok=True)
+            tmp = p.with_suffix(p.suffix + ".dl")
+            tmp.write_bytes(raw)
+            tmp.replace(p)
+            S["sha"][nm], S["hash"][nm] = it.get("sha"), hashlib.sha1(raw).hexdigest()
+    if MODE == "payroll":  # file do dashboard xóa (ví dụ danh sách nhân sự cũ) -> xóa bản cục bộ
+        names = {it.get("name") for it in items if isinstance(it, dict)}
+        for nm in GH_FILES - SALARY_FILES:
+            if nm not in names and nm in S["sha"] and (DATA_DIR / nm).exists():
+                (DATA_DIR / nm).unlink(missing_ok=True)
+                S["sha"].pop(nm, None)
 
 
 def gh_status():
@@ -1970,7 +2031,10 @@ def login_screen():
             st.warning(notice)
         st.markdown('<div class="lg-title">Đăng nhập</div><div class="lg-sub">Dùng email tài khoản dự án đã được cấp.</div>',
                     unsafe_allow_html=True)
-        t_login, t_reset = st.tabs(["Đăng nhập", "Kích hoạt / Quên MK"])
+        if MODE == "payroll":
+            st.caption("Dùng tài khoản và mật khẩu của dashboard chính. Quên mật khẩu: vào dashboard chính → 'Kích hoạt / Quên MK'"
+                       + (f" ({DASHBOARD_URL})." if DASHBOARD_URL else "."))
+        t_login, t_reset = st.tabs(["Đăng nhập", "Kích hoạt / Quên MK"]) if MODE != "payroll" else (st.container(), None)
         with t_login:
             with st.form("login_form"):
                 email = st.text_input("Email / tên đăng nhập", key="login_email")
@@ -1983,34 +2047,35 @@ def login_screen():
                     record_login(user["email"], user.get("role", ""))
                     st.rerun()
                 st.error(msg)
-        with t_reset:
-            st.caption("Kích hoạt tài khoản mới hoặc đặt lại mật khẩu bằng **mã dùng một lần**.")
-            st.markdown("**Bước 1 – Lấy mã**")
-            with st.form("reqcode_form"):
-                r_email = st.text_input("Email tài khoản", key="rq_email")
-                r_name = st.text_input("Họ tên (để quản trị nhận diện)", key="rq_name")
-                r_note = st.text_input("Ghi chú (không bắt buộc)", key="rq_note")
-                go_rq = st.form_submit_button("Gửi yêu cầu cấp mã")
-            if go_rq:
-                if not r_email.strip():
-                    st.error("Vui lòng nhập email tài khoản.")
-                else:
-                    request_reset(r_email, r_name, r_note)
-                    st.success("Đã ghi nhận yêu cầu. Nếu email có trong hệ thống, bạn sẽ nhận mã qua email "
-                               "(kiểm tra cả mục Spam) hoặc từ quản trị viên. Có mã rồi thì sang Bước 2.")
-            st.markdown("**Bước 2 – Nhập mã và đặt mật khẩu mới**")
-            with st.form("applycode_form"):
-                a_email = st.text_input("Email tài khoản", key="ap_email")
-                a_code = st.text_input("Mã nhận được", key="ap_code")
-                a_new = st.text_input("Mật khẩu mới (từ 8 ký tự, có chữ và số)", type="password", key="ap_new")
-                a_cf = st.text_input("Nhập lại mật khẩu mới", type="password", key="ap_cf")
-                go_ap = st.form_submit_button("Đặt mật khẩu mới", type="primary")
-            if go_ap:
-                e_ = apply_reset_code(a_email, a_code, a_new, a_cf)
-                if e_:
-                    st.error(e_)
-                else:
-                    st.success("Đã đặt mật khẩu mới. Quay lại tab 'Đăng nhập' để vào hệ thống.")
+        if t_reset is not None:
+            with t_reset:
+                st.caption("Kích hoạt tài khoản mới hoặc đặt lại mật khẩu bằng **mã dùng một lần**.")
+                st.markdown("**Bước 1 – Lấy mã**")
+                with st.form("reqcode_form"):
+                    r_email = st.text_input("Email tài khoản", key="rq_email")
+                    r_name = st.text_input("Họ tên (để quản trị nhận diện)", key="rq_name")
+                    r_note = st.text_input("Ghi chú (không bắt buộc)", key="rq_note")
+                    go_rq = st.form_submit_button("Gửi yêu cầu cấp mã")
+                if go_rq:
+                    if not r_email.strip():
+                        st.error("Vui lòng nhập email tài khoản.")
+                    else:
+                        request_reset(r_email, r_name, r_note)
+                        st.success("Đã ghi nhận yêu cầu. Nếu email có trong hệ thống, bạn sẽ nhận mã qua email "
+                                   "(kiểm tra cả mục Spam) hoặc từ quản trị viên. Có mã rồi thì sang Bước 2.")
+                st.markdown("**Bước 2 – Nhập mã và đặt mật khẩu mới**")
+                with st.form("applycode_form"):
+                    a_email = st.text_input("Email tài khoản", key="ap_email")
+                    a_code = st.text_input("Mã nhận được", key="ap_code")
+                    a_new = st.text_input("Mật khẩu mới (từ 8 ký tự, có chữ và số)", type="password", key="ap_new")
+                    a_cf = st.text_input("Nhập lại mật khẩu mới", type="password", key="ap_cf")
+                    go_ap = st.form_submit_button("Đặt mật khẩu mới", type="primary")
+                if go_ap:
+                    e_ = apply_reset_code(a_email, a_code, a_new, a_cf)
+                    if e_:
+                        st.error(e_)
+                    else:
+                        st.success("Đã đặt mật khẩu mới. Quay lại tab 'Đăng nhập' để vào hệ thống.")
         st.caption("Cần hỗ trợ thêm: liên hệ quản trị dashboard.")
 
 
@@ -2044,7 +2109,9 @@ def emergency_reset():
 
 # Cấu hình [emergency] đặt trong Streamlit Secrets (Manage app → Settings → Secrets), KHÔNG viết vào file này.
 gh_restore()  # tải dữ liệu đã lưu trên GitHub về trước khi đọc tài khoản
-emergency_reset()
+gh_sync(30 if MODE == "payroll" else 60)  # nhận bản mới do app kia ghi (tài khoản, raw / kỳ lương)
+if MODE != "payroll":  # app tính lương không ghi tài khoản
+    emergency_reset()
 AUTH_ON = True  # luôn bật đăng nhập (không còn chế độ mở)
 if AUTH_ON:
     USER = st.session_state.get("user")
@@ -2531,7 +2598,9 @@ for _pre in ("l1", "l2"):
     st.session_state.setdefault(f"{_pre}_name", None)
     st.session_state.setdefault(f"{_pre}_saved", None)
     p = saved_file(_pre)
-    if st.session_state[f"{_pre}_bytes"] is None and p is not None:  # mở lại app -> tự nạp file đã lưu
+    if p is not None and (st.session_state[f"{_pre}_bytes"] is None
+                          or st.session_state.get(f"{_pre}_mtime", 0) < p.stat().st_mtime):  # mở lại app / có raw mới -> tự nạp
+        st.session_state[f"{_pre}_mtime"] = p.stat().st_mtime
         st.session_state[f"{_pre}_bytes"] = p.read_bytes()
         st.session_state[f"{_pre}_name"] = p.name
         st.session_state[f"{_pre}_saved"] = pd.Timestamp(p.stat().st_mtime, unit="s", tz="UTC") \
@@ -2548,31 +2617,39 @@ with st.sidebar:
         if st.button("Đăng xuất", key="logout"):
             st.session_state.pop("user", None)
             st.rerun()
-        with st.expander("🔑 Đổi mật khẩu"):
-            with st.form("pw_form", clear_on_submit=True):
-                p_old = st.text_input("Mật khẩu hiện tại", type="password", key="pw_old")
-                p_new = st.text_input("Mật khẩu mới (từ 8 ký tự, có chữ và số)", type="password", key="pw_new")
-                p_cf = st.text_input("Nhập lại mật khẩu mới", type="password", key="pw_cf")
-                go_pw = st.form_submit_button("Đổi mật khẩu")
-            if go_pw:
-                err_pw = check_new_password(p_old, p_new, p_cf) or change_password(USER["email"], p_old, p_new)
-                if err_pw:
-                    st.error(err_pw)
-                else:
-                    st.success("Đã đổi mật khẩu. Lần đăng nhập sau dùng mật khẩu mới.")
+        if MODE == "payroll":
+            st.caption("Đổi mật khẩu, quản lý tài khoản và nạp raw ở dashboard chính" + (f": {DASHBOARD_URL}" if DASHBOARD_URL else "."))
+        else:
+            with st.expander("🔑 Đổi mật khẩu"):
+                with st.form("pw_form", clear_on_submit=True):
+                    p_old = st.text_input("Mật khẩu hiện tại", type="password", key="pw_old")
+                    p_new = st.text_input("Mật khẩu mới (từ 8 ký tự, có chữ và số)", type="password", key="pw_new")
+                    p_cf = st.text_input("Nhập lại mật khẩu mới", type="password", key="pw_cf")
+                    go_pw = st.form_submit_button("Đổi mật khẩu")
+                if go_pw:
+                    err_pw = check_new_password(p_old, p_new, p_cf) or change_password(USER["email"], p_old, p_new)
+                    if err_pw:
+                        st.error(err_pw)
+                    else:
+                        st.success("Đã đổi mật khẩu. Lần đăng nhập sau dùng mật khẩu mới.")
     else:
         st.markdown(chip("⚠️ Chưa bật đăng nhập (thiếu users.csv)", "warn"), unsafe_allow_html=True)
-    st.markdown('<div class="sbt">Chế độ xem</div>', unsafe_allow_html=True)
-    view = st.radio("Chế độ", ["📌 LẦN 1", "📌 LẦN 2"] + (["📊 CEO VIEW"] if IS_ADMIN else []), index=0,
-                    label_visibility="collapsed")
+    if MODE == "payroll":
+        view = "💰 LƯƠNG"
+    else:
+        st.markdown('<div class="sbt">Chế độ xem</div>', unsafe_allow_html=True)
+        view = st.radio("Chế độ", ["📌 LẦN 1", "📌 LẦN 2"] + (["📊 CEO VIEW"] if IS_ADMIN else []), index=0,
+                        label_visibility="collapsed")
     st.markdown('<div class="sbt">Dữ liệu</div>', unsafe_allow_html=True)
     for lbl, pre in [("Raw Data Lần 1", "l1"), ("Raw Data Lần 2", "l2")]:
-        up = st.file_uploader(lbl, type=["xlsx", "xls"], key=f"up_{pre}") if IS_ADMIN else None
+        up = st.file_uploader(lbl, type=["xlsx", "xls"], key=f"up_{pre}") if IS_ADMIN and MODE != "payroll" else None
         if up:
             data = up.getvalue()
             if data != st.session_state[f"{pre}_bytes"]:
                 st.session_state[f"{pre}_bytes"], st.session_state[f"{pre}_name"] = data, up.name
                 ok = save_raw(pre, data)
+                if ok:
+                    st.session_state[f"{pre}_mtime"] = (DATA_DIR / f"raw_{pre}.xlsx").stat().st_mtime
                 st.session_state[f"{pre}_saved"] = pd.Timestamp.now(tz="Asia/Ho_Chi_Minh").strftime("%d/%m %H:%M") if ok else None
         if st.session_state[f"{pre}_bytes"] is not None:
             when = st.session_state[f"{pre}_saved"]
@@ -2601,10 +2678,10 @@ with st.sidebar:
             DEFAULT_MAX = st.number_input("Điểm tối đa (khi raw thiếu 'Thang điểm')", 1, 1000, 100)
             ALLOWED_KW = st.text_input("Vị trí được phép phỏng vấn Plus (từ khóa, cách nhau bằng dấu phẩy)", DEFAULT_ALLOWED,
                                        help="Bài Plus của MSNV có vị trí không chứa từ khóa nào ở đây sẽ bị báo SAI ĐỐI TƯỢNG.")
-            u4 = st.file_uploader("Danh sách nhân sự mới (Excel/CSV)", type=["xlsx", "xls", "csv"], key="up_staff")
+            u4 = st.file_uploader("Danh sách nhân sự mới (Excel/CSV)", type=["xlsx", "xls", "csv"], key="up_staff") if MODE != "payroll" else None
             CAMPUS_KW = st.text_input("Từ khóa nhận diện CAMPUS", "CAMPUS",
                                       help="App xếp plan vào CAMPUS khi từ khóa này có trong Mã cửa hàng, Hệ thống hoặc Tên plan.")
-            u3 = st.file_uploader("DS cửa hàng thay thế (CSV/Excel)", type=["csv", "xlsx", "xls"], key="up_store")
+            u3 = st.file_uploader("DS cửa hàng thay thế (CSV/Excel)", type=["csv", "xlsx", "xls"], key="up_store") if MODE != "payroll" else None
     stores = default_stores
     if u3:
         parsed = parse_store_master(u3.getvalue(), u3.name)
@@ -2651,10 +2728,15 @@ with st.sidebar:
     if len(stores) and not FLAGS_OK:
         st.markdown(chip("⚠️ store_master.csv là bản cũ (thiếu cột Mystery/L2)", "warn"), unsafe_allow_html=True)
 
-VIEW_TITLE = {"📌 LẦN 1": "Đợt audit Lần 1", "📌 LẦN 2": "Đợt audit Lần 2", "📊 CEO VIEW": "Tổng quan điều hành"}
+VIEW_TITLE = {"📌 LẦN 1": "Đợt audit Lần 1", "📌 LẦN 2": "Đợt audit Lần 2", "📊 CEO VIEW": "Tổng quan điều hành",
+              "💰 LƯƠNG": "Tính lương Field Lead · dùng chung tài khoản và raw với dashboard"}
 _p = "l2" if view == "📌 LẦN 2" else "l1"
 _chips = []
-if view != "📊 CEO VIEW":
+if view == "💰 LƯƠNG":
+    for _pp, _lb in (("l1", "L1"), ("l2", "L2")):
+        _nm, _when = st.session_state.get(f"{_pp}_name"), st.session_state.get(f"{_pp}_saved")
+        _chips.append(chip(f"Raw {_lb}: " + (f"{_when}" if _nm else "chưa có"), ""))
+elif view != "📊 CEO VIEW":
     _nm, _when = st.session_state.get(f"{_p}_name"), st.session_state.get(f"{_p}_saved")
     _chips.append(chip(f"📄 {_nm}" + (f" · {_when}" if _when else "") if _nm else "Chưa nạp dữ liệu", ""))
 if selected_leader != "Tất cả":
@@ -2663,8 +2745,8 @@ if AUTH_ON:
     _chips.append(chip(f"👤 {USER.get('display_name') or USER['email']} · {ROLE_LABEL[ROLE]}", ""))
 _chips.append(chip(f"v{APP_VERSION}", ""))
 st.markdown(
-    f'<div class="hero"><div><div class="hero-title">CellphoneS Audit Control Tower</div>'
-    f'<div class="hero-sub">{VIEW_TITLE[view]} · {"Trade CPS · Plus · Trả bài · QC" if view == "📌 LẦN 2" else "Trade CPS/DTV · Plus · Mystery · CAMPUS · Trả bài · QC"}</div></div>'
+    f'<div class="hero"><div><div class="hero-title">{"CellphoneS Payroll · Tính lương" if MODE == "payroll" else "CellphoneS Audit Control Tower"}</div>'
+    f'<div class="hero-sub">{VIEW_TITLE[view]}{"" if MODE == "payroll" else " · " + ("Trade CPS · Plus · Trả bài · QC" if view == "📌 LẦN 2" else "Trade CPS/DTV · Plus · Mystery · CAMPUS · Trả bài · QC")}</div></div>'
     f'<div class="chips">{"".join(_chips)}</div></div>', unsafe_allow_html=True)
 
 
@@ -5924,6 +6006,10 @@ def tab_salary():
     if not IS_ADMIN:
         st.error("Chức năng lương chỉ dành cho Quản trị.")
         return
+    if MODE != "payroll" and PAYROLL_URL:
+        st.info("Tính lương đã chuyển sang app riêng (dùng chung tài khoản và raw với dashboard).")
+        st.link_button("💰 Mở app tính lương", PAYROLL_URL, type="primary")
+        return
     D = per_load()
     now_key = pd.Timestamp.now(tz="Asia/Ho_Chi_Minh").strftime("%Y-%m")
     rounds = salary_rounds()
@@ -6379,7 +6465,21 @@ def ceo_view():
     show_chart(fig)
 
 
-if view == "📊 CEO VIEW":
+if MODE == "payroll":
+    if GH:
+        _gk, _gt = gh_status()
+        if _gk == "warn":
+            st.warning(_gt)
+    if not (st.session_state.get("l1_bytes") or st.session_state.get("l2_bytes")):
+        st.info("Chưa có raw. Quản trị nạp raw Lần 1 / Lần 2 ở dashboard chính, app này tự nhận trong khoảng 1 phút.")
+    if IS_ADMIN:
+        safe(tab_salary)
+    elif ROLE == "lead":
+        safe(tab_salary_lead)
+    else:
+        st.info("App này dùng để tính lương cho Quản trị và Lead. Xem tiến độ công việc ở dashboard chính"
+                + (f": {DASHBOARD_URL}" if DASHBOARD_URL else "."))
+elif view == "📊 CEO VIEW":
     safe(ceo_view)
 else:
     pre, label = ("l1", "Lần 1") if view == "📌 LẦN 1" else ("l2", "Lần 2")
