@@ -30,7 +30,7 @@ import streamlit as st
 st.set_page_config(page_title="CellphoneS Audit Platform", page_icon="📱",
                    layout="wide", initial_sidebar_state="auto")
 
-APP_VERSION = "7.5.0"
+APP_VERSION = "7.6.0"
 CPS_ITEMS = ["Demo", "Tủ máy", "Vách/Đảo", "CellphoneS"]
 DTV_ITEMS = ["Trade Audit DTV"]
 PLUS_ITEMS = [f"Plus {i}" for i in range(1, 6)]
@@ -1482,7 +1482,12 @@ def verify_login(email, pw):
 GH_FILES = {"users_live.csv", "login_log.json", "reset_requests.json", "requests.json", "reject_history.json",
             "store_lead_override.csv", "salary_periods.json", "salary_config.json", "salary_roster.csv", ".emergency_done",
             "raw_l1.xlsx", "raw_l2.xlsx", "nhan_su_upload.xlsx", "nhan_su_upload.xls", "nhan_su_upload.csv"}
-GH_MIN_GAP = {"login_log.json": 600}  # nhật ký đăng nhập: gom lại, tối đa 10 phút lưu 1 lần
+GH_MIN_GAP = {"login_log.json": 600}
+PAYROLL_RAW_PREFIX = "payroll_raw_"   # raw cả tháng nạp riêng cho từng kỳ lương: payroll_raw_2026-10_1.xlsx
+
+
+def gh_tracked(name):
+    return name in GH_FILES or str(name).startswith(PAYROLL_RAW_PREFIX)  # nhật ký đăng nhập: gom lại, tối đa 10 phút lưu 1 lần
 GH_MAX_BYTES = 90 * 1024 * 1024       # giới hạn của GitHub cho 1 file qua API
 
 
@@ -1519,9 +1524,10 @@ SALARY_FILES = {"salary_periods.json", "salary_config.json", "salary_roster.csv"
 def gh_owned(name):
     """Mỗi loại dữ liệu chỉ do MỘT app ghi: app tính lương ghi kỳ lương; dashboard ghi phần còn lại
     (và cả kỳ lương nếu chưa có app tính lương riêng). App kia chỉ đọc và tự cập nhật."""
+    sal = name in SALARY_FILES or str(name).startswith(PAYROLL_RAW_PREFIX)
     if MODE == "payroll":
-        return name in SALARY_FILES
-    return not (PAYROLL_URL and name in SALARY_FILES)
+        return sal
+    return not (PAYROLL_URL and sal)
 
 
 def _gh_req(cfg, method, name, body=None, accept="application/vnd.github+json", timeout=120):
@@ -1620,7 +1626,7 @@ def persist(path):
     if not GH:
         return
     name = Path(path).name
-    if name not in GH_FILES or not gh_owned(name):
+    if not gh_tracked(name) or not gh_owned(name):
         return
     S = _gh_state()
     with S["lock"]:
@@ -1647,7 +1653,8 @@ def gh_restore():
     if code != 200:
         S["err"] = f"Không đọc được repo dữ liệu GitHub ({code}). Kiểm tra Secrets [github_store]."
         return
-    items = [it for it in json.loads(body) if isinstance(it, dict) and it.get("type") == "file" and it.get("name") in GH_FILES]
+    items = [it for it in json.loads(body) if isinstance(it, dict) and it.get("type") == "file" and gh_tracked(it.get("name"))
+             and not (MODE != "payroll" and PAYROLL_URL and str(it.get("name")).startswith(PAYROLL_RAW_PREFIX))]
     DATA_DIR.mkdir(exist_ok=True)
     n = 0
     with st.spinner("Đang tải dữ liệu đã lưu (tài khoản, mật khẩu, kỳ lương, raw…) từ GitHub..."):
@@ -1685,7 +1692,7 @@ def gh_sync(every=60):
         return
     for it in items:
         nm = it.get("name") if isinstance(it, dict) else None
-        if nm not in GH_FILES or gh_owned(nm) or it.get("type") != "file":
+        if not gh_tracked(nm) or gh_owned(nm) or it.get("type") != "file" or str(nm).startswith(PAYROLL_RAW_PREFIX):
             continue
         p = DATA_DIR / nm
         if S["sha"].get(nm) == it.get("sha") and p.exists():
@@ -2478,9 +2485,10 @@ def update_reject_history(P):
         return load_rej_hist()
 
 
-def mark_returned(P):
-    """Thêm 'Số lần bị trả về' / 'Từng bị trả về' cho từng plan (gồm cả plan đang bị trả về và plan đã từng bị trả về rồi bổ sung)."""
-    h = update_reject_history(P)
+def mark_returned(P, update=True):
+    """Thêm 'Số lần bị trả về' / 'Từng bị trả về' cho từng plan (gồm cả plan đang bị trả về và plan đã từng bị trả về rồi bổ sung).
+    update=False: chỉ đọc lịch sử (dùng cho raw tháng cũ nạp riêng để tính lương, không làm lẫn lịch sử của dashboard)."""
+    h = update_reject_history(P) if update else load_rej_hist()
     P = P.copy()
     P["Số lần bị trả về"] = P["Tên Plan"].map(lambda n: int(h.get(n, {}).get("times", 0)))
     P.loc[P["Bị từ chối"] & (P["Số lần bị trả về"] < 1), "Số lần bị trả về"] = 1
@@ -4946,8 +4954,32 @@ def vnd(x):
         return ""
 
 
-def salary_rounds():
-    """Dữ liệu hai đợt (nếu đã nạp) để tính lương: Lần 1 đầy đủ, Lần 2 chỉ Trade Audit CPS và Audit Plus."""
+def month_raw_paths(sel):
+    return sorted(DATA_DIR.glob(f"{PAYROLL_RAW_PREFIX}{sel}_*.xlsx"))
+
+
+def salary_rounds(paths=None):
+    """Dữ liệu hai đợt để tính lương: Lần 1 đầy đủ, Lần 2 chỉ Trade Audit CPS và Audit Plus.
+    paths = các file raw cả tháng của kỳ (một file chứa cả Lần 1 và Lần 2, phân biệt bằng cột 'Chấm'; hoặc 2 file riêng)."""
+    if paths:
+        out = {}
+        for label in ("Lần 1", "Lần 2"):
+            frames = []
+            for p in paths:
+                try:
+                    P = compute_all(p.read_bytes(), label, stores, DEFAULT_MAX, CAMPUS_KW, APP_VERSION)["P"]
+                except Exception:  # noqa: BLE001
+                    continue
+                if not P.empty:
+                    frames.append(P)
+            if not frames:
+                continue
+            P = pd.concat(frames, ignore_index=True).drop_duplicates("Tên Plan", keep="last")
+            if label == "Lần 2":
+                P = P[P["Nghiệp vụ"].isin(["Trade", "Plus"]) & (P["Hệ thống"] == "CPS")]
+            if len(P):
+                out[label] = mark_returned(add_overdue(P.reset_index(drop=True)), update=False)
+        return out
     out = {}
     for label, pre in (("Lần 1", "l1"), ("Lần 2", "l2")):
         b = st.session_state.get(f"{pre}_bytes")
@@ -6049,12 +6081,43 @@ def tab_salary():
             per_save(D)
             st.rerun()
         return
-    if not rounds:
-        st.info("Chưa có dữ liệu raw. Nạp file raw Lần 1 và Lần 2 ở thanh bên trái để tính lương.")
+    # ----- Nguồn raw của kỳ lương -----
+    src_opts = {"dash": "Raw hiện tại của dashboard (Lần 1 + Lần 2)", "month": "File raw cả tháng nạp riêng cho kỳ này"}
+    s1, s2 = st.columns([1.3, 2])
+    src = s1.radio("Nguồn rawdata để tính lương", list(src_opts), format_func=src_opts.get,
+                   index=0 if PD.get("raw_src", "dash") == "dash" else 1, key=K("src"))
+    if src != PD.get("raw_src", "dash"):
+        PD["raw_src"] = src
+        per_save(D)
+    if src == "month":
+        paths = month_raw_paths(sel)
+        with s2:
+            if paths:
+                st.caption("Đang dùng: " + ", ".join(f"{p.name.split('_', 3)[-1]} ({p.stat().st_size / 1e6:.1f}MB)" for p in paths)
+                           + f" · nạp lúc {fmt_ts(pd.Timestamp(max(p.stat().st_mtime for p in paths), unit='s', tz='UTC').tz_convert('Asia/Ho_Chi_Minh').isoformat())}")
+            ups = st.file_uploader(f"Raw cả tháng {period}: 1 file có cả Lần 1 và Lần 2 (cột 'Chấm'), hoặc 2 file Lần 1 + Lần 2",
+                                   type=["xlsx"], accept_multiple_files=True, key=K("mraw"))
+            if ups and st.button(f"📥 Dùng {len(ups)} file này cho {period}", type="primary", key=K("mraw_btn")):
+                for p in month_raw_paths(sel):
+                    p.unlink(missing_ok=True)
+                    persist(p)
+                DATA_DIR.mkdir(exist_ok=True)
+                for i, u in enumerate(ups[:4], 1):
+                    tgt = DATA_DIR / f"{PAYROLL_RAW_PREFIX}{sel}_{i}.xlsx"
+                    tgt.write_bytes(u.getvalue())
+                    persist(tgt)
+                st.rerun()
+        rounds = salary_rounds(month_raw_paths(sel))
+        if not rounds:
+            st.info(f"Chưa có raw cả tháng cho {period}. Nạp file ở trên (xuất từ hệ thống audit, gồm sheet Trade Audit, "
+                    "Trade Audit Plus, Mystery Audit).")
+            return
+    elif not rounds:
+        st.info("Chưa có dữ liệu raw. Nạp raw Lần 1 và Lần 2 ở dashboard, hoặc chọn 'File raw cả tháng nạp riêng cho kỳ này'.")
         return
     miss = [lb for lb in ("Lần 1", "Lần 2") if lb not in rounds]
     if miss:
-        st.warning(f"Chưa nạp raw {', '.join(miss)}: lương chỉ tính trên dữ liệu đã nạp ({', '.join(rounds)}).")
+        st.warning(f"Raw chưa có dữ liệu {', '.join(miss)}: lương chỉ tính trên dữ liệu đang có ({', '.join(rounds)}).")
 
     b1, b2 = st.columns([2, 2])
     bchoice = b1.radio("Tính lương theo", ["QC đã duyệt (chuẩn)", "Field đã up (dự kiến, gồm plan chờ QC)"], horizontal=True,
@@ -6105,6 +6168,15 @@ def tab_salary():
 
     ledger = payroll_ledger(rounds, cfg, PD)
     rejects = payroll_rejects(rounds, PD)
+    team_opts = ["Tất cả các team"] + sorted({u["Field Lead"] for u in ledger} | {r["Field Lead"] for r in rejects}, key=lead_rank)
+    team = st.selectbox("👥 Tính lương cho", team_opts, key=K("team"),
+                        help="Chọn một Lead: chỉ tính và xuất bảng lương của team đó, theo nhân sự có tên trong rawdata của team.")
+    team_on = team != "Tất cả các team"
+    if team_on:
+        ledger = [u for u in ledger if u["Field Lead"] == team]
+        rejects = [r for r in rejects if r["Field Lead"] == team]
+        st.info(f"Đang tính riêng **team {team}**: {len(ledger)} lượt, {len(rejects)} plan từ chối/bổ sung. "
+                "Bảng lương, nhân sự và file xuất chỉ gồm team này.")
     if not ledger and not rejects:
         st.info("Chưa có lượt nào đủ điều kiện tính lương (cửa hàng cần hoàn thành hạng mục). Thử chọn 'Field đã up' để xem dự kiến.")
         return
@@ -6307,7 +6379,9 @@ def tab_salary():
                 st.error(f"Không đọc được file: {ex}")
         snap = payroll_snapshot(sel, cfg, PD, ledger, rejects, res)
         x1, x2 = st.columns(2)
-        x1.download_button("📥 Xuất bảng lương đầy đủ (theo mẫu)", data=payroll_xlsx_cached(snap, None, up_pii), file_name=f"bang_luong_{sel}_{stamp()}.xlsx",
+        x1.download_button(f"📥 Xuất bảng lương team {team} (theo mẫu)" if team_on else "📥 Xuất bảng lương đầy đủ (theo mẫu)",
+                           data=payroll_xlsx_cached(snap, None, up_pii),
+                           file_name=f"bang_luong_{sel}" + (f"_team_{norm(team).replace(' ', '_')}" if team_on else "") + f"_{stamp()}.xlsx",
                            mime=XLSX_MIME, key=K("dl_full"), type="primary")
         team = x2.selectbox("File cho từng team (để Lead gửi Field đối chiếu)", ["—"] + list(bylead["Field Lead"]), key=K("dl_team_pick"))
         if team != "—":
@@ -6320,7 +6394,9 @@ def tab_salary():
         if PD.get("published"):
             st.info(f"Đang gửi Lead bản lúc {fmt_ts(PD.get('published_at', ''))}.")
         g1, g2, g3 = st.columns(3)
-        if g1.button("📢 Gửi / cập nhật cho Lead đối chiếu", key=K("pub")):
+        if team_on:
+            st.warning("Đang tính riêng một team: chọn 'Tất cả các team' ở đầu trang để gửi Lead đối chiếu hoặc chốt kỳ (tránh bản gửi chỉ có 1 team).")
+        if g1.button("📢 Gửi / cập nhật cho Lead đối chiếu", key=K("pub"), disabled=team_on):
             PD["config"] = cfg
             PD["result"], PD["published"], PD["published_at"] = snap, True, _now_iso()
             per_save(D)
@@ -6329,7 +6405,7 @@ def tab_salary():
             PD["published"] = False
             per_save(D)
             st.rerun()
-        if g3.button("🔒 Chốt kỳ lương", key=K("lock"), type="primary"):
+        if g3.button("🔒 Chốt kỳ lương", key=K("lock"), type="primary", disabled=team_on):
             PD["config"] = cfg
             PD["result"], PD["published"], PD["published_at"] = snap, True, _now_iso()
             PD["locked"], PD["locked_at"] = True, _now_iso()
