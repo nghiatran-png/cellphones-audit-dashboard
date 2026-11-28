@@ -30,7 +30,7 @@ import streamlit as st
 st.set_page_config(page_title="CellphoneS Audit Platform", page_icon="📱",
                    layout="wide", initial_sidebar_state="auto")
 
-APP_VERSION = "7.6.0"
+APP_VERSION = "8.0.0"
 CPS_ITEMS = ["Demo", "Tủ máy", "Vách/Đảo", "CellphoneS"]
 DTV_ITEMS = ["Trade Audit DTV"]
 PLUS_ITEMS = [f"Plus {i}" for i in range(1, 6)]
@@ -1481,7 +1481,7 @@ def verify_login(email, pw):
 # =====================================================================
 GH_FILES = {"users_live.csv", "login_log.json", "reset_requests.json", "requests.json", "reject_history.json",
             "store_lead_override.csv", "salary_periods.json", "salary_config.json", "salary_roster.csv", ".emergency_done",
-            "raw_l1.xlsx", "raw_l2.xlsx", "nhan_su_upload.xlsx", "nhan_su_upload.xls", "nhan_su_upload.csv"}
+            "report_config.json", "metrics_history.json", "raw_l1.xlsx", "raw_l2.xlsx", "nhan_su_upload.xlsx", "nhan_su_upload.xls", "nhan_su_upload.csv"}
 GH_MIN_GAP = {"login_log.json": 600}
 PAYROLL_RAW_PREFIX = "payroll_raw_"   # raw cả tháng nạp riêng cho từng kỳ lương: payroll_raw_2026-10_1.xlsx
 
@@ -2647,7 +2647,7 @@ with st.sidebar:
     else:
         st.markdown('<div class="sbt">Chế độ xem</div>', unsafe_allow_html=True)
         view = st.radio("Chế độ", ["📌 LẦN 1", "📌 LẦN 2"] + (["📊 CEO VIEW"] if IS_ADMIN else []), index=0,
-                        label_visibility="collapsed")
+                        label_visibility="collapsed", key="view_mode")
     st.markdown('<div class="sbt">Dữ liệu</div>', unsafe_allow_html=True)
     for lbl, pre in [("Raw Data Lần 1", "l1"), ("Raw Data Lần 2", "l2")]:
         up = st.file_uploader(lbl, type=["xlsx", "xls"], key=f"up_{pre}") if IS_ADMIN and MODE != "payroll" else None
@@ -6516,29 +6516,804 @@ def render_round(file_bytes, fname, label):
     for tb, (_, fn) in zip(st.tabs([p[0] for p in plan]), plan):
         with tb:
             fn()
+    if IS_ADMIN and time.time() - st.session_state.get("_mrec", 0) > 3600:  # ghi chỉ số ngày cho xu hướng (tối đa 1 lần / giờ)
+        st.session_state["_mrec"] = time.time()
+        try:
+            _rr = report_rounds()
+            if _rr:
+                _mo = report_month(_rr)
+                record_metrics(_mo, report_frame(_rr, _jload(REPORT_FILE, {}).get(_mo, {})))
+        except Exception:  # noqa: BLE001
+            pass
 
 
-def ceo_view():
-    frames = []
-    for label, pre in [("Lần 1", "l1"), ("Lần 2", "l2")]:
+# =====================================================================
+# Báo cáo tháng cho CEO: deadline, đúng hạn / trễ, tỷ lệ sai sót theo 3 hạng mục, team, nhân sự, QC, xu hướng
+# =====================================================================
+REPORT_FILE = DATA_DIR / "report_config.json"     # mốc deadline theo tháng (Quản trị nhập)
+METRIC_FILE = DATA_DIR / "metrics_history.json"   # ảnh chụp chỉ số theo ngày -> không mất khi data hoàn thành 100%
+DL_KEYS = [("L1", "Trade Audit + Plus · Lần 1"), ("L2", "Trade Audit + Plus · Lần 2"),
+           ("KHBM", "Khách hàng bí mật (Mystery, CAMPUS)"), ("DTV", "Trade Audit DTV")]
+HM3 = ["Trade Audit", "Trade Audit Plus", "Mystery"]
+HM3_COLORS = {"Trade Audit": "#2e90fa", "Trade Audit Plus": "#06aed4", "Mystery": "#f79009"}
+DL_LABEL = {"ONTIME": "✅ Đúng hạn", "LATE": "⏰ Up trễ", "OVERDUE": "🚨 Quá hạn chưa up", "PENDING": "⏳ Chưa đến hạn", "NODL": "— Chưa có deadline"}
+
+
+def _jload(p, default):
+    try:
+        return json.loads(Path(p).read_text("utf-8")) if Path(p).exists() else default
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _jsave(p, d):
+    with _log_lock():
+        DATA_DIR.mkdir(exist_ok=True)
+        tmp = Path(p).with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False), "utf-8")
+        tmp.replace(p)
+    persist(p)
+
+
+def today_hcm():
+    return pd.Timestamp.now(tz="Asia/Ho_Chi_Minh").tz_localize(None).normalize()
+
+
+def report_rounds():
+    """Raw hai đợt của dashboard cho báo cáo: Lần 1 đầy đủ (Trade, Plus, Mystery, CAMPUS); Lần 2 Trade + Plus CPS."""
+    out = {}
+    for label, pre in (("Lần 1", "l1"), ("Lần 2", "l2")):
         b = st.session_state.get(f"{pre}_bytes")
         if b is None:
             continue
         P = compute_all(b, label, stores, DEFAULT_MAX, CAMPUS_KW, APP_VERSION)["P"]
         if P.empty:
             continue
-        ls = analyze(P, label)[3]
-        ls.insert(0, "Đợt", label)
-        frames.append(ls)
+        if label == "Lần 2":
+            P = P[P["Nghiệp vụ"].isin(["Trade", "Plus"]) & (P["Hệ thống"] == "CPS")]
+        out[label] = mark_returned(add_overdue(P.reset_index(drop=True)), update=False)
+    return out
+
+
+def report_month(rounds):
+    dts = [P["Ngày dữ liệu"].max() for P in rounds.values() if "Ngày dữ liệu" in P.columns and len(P)]
+    dts = [d for d in dts if pd.notna(d)]
+    return (max(dts) if dts else today_hcm()).strftime("%Y-%m")
+
+
+def report_frame(rounds, dl, today=None):
+    """Một dòng / plan của tháng (Lần 1 + Lần 2) kèm hạng mục (3 nhóm), deadline áp dụng và tình trạng so với deadline."""
+    today = today if today is not None else today_hcm()
+    frames = []
+    for label, P in rounds.items():
+        x = P.copy()
+        if label == "Lần 2":
+            x = x[x["Nghiệp vụ"] != "Mystery"]
+        x["Đợt"] = label
+        frames.append(x)
     if not frames:
+        return pd.DataFrame()
+    A = pd.concat(frames, ignore_index=True)
+    A["HM"] = np.select([A["Nghiệp vụ"].eq("Trade"), A["Nghiệp vụ"].eq("Plus")], ["Trade Audit", "Trade Audit Plus"], "Mystery")
+    key = np.select([A["Nghiệp vụ"].eq("Mystery"), A["Nghiệp vụ"].eq("Trade") & A["Hệ thống"].eq("DTV"), A["Đợt"].eq("Lần 2")],
+                    ["KHBM", "DTV", "L2"], "L1")
+    A["_dl"] = key
+    dmap = {k: pd.to_datetime(v, errors="coerce") for k, v in (dl or {}).items() if v}
+    A["Deadline"] = pd.to_datetime(pd.Series(key, index=A.index).map(dmap), errors="coerce")
+    th = pd.to_datetime(A["th_date"], errors="coerce").dt.normalize()
+    up, has = A["Đã up"].astype(bool), A["Deadline"].notna()
+    late = up & has & th.notna() & (th > A["Deadline"])
+    A["_dlst"] = np.select([~has, up & ~late, late, ~up & (today > A["Deadline"])], ["NODL", "ONTIME", "LATE", "OVERDUE"], "PENDING")
+    A["Trễ (ngày)"] = np.where(late, (th - A["Deadline"]).dt.days, np.where(A["_dlst"].eq("OVERDUE"), (today - A["Deadline"]).dt.days, 0))
+    A["Người thực hiện"] = A["Field name"].map(clean_name).replace("", "(chưa gán)")
+    return A
+
+
+def kstats(g):
+    """Chỉ số chuẩn của một nhóm plan."""
+    n = len(g)
+    if n == 0:
+        return {"Plan giao": 0}
+    up = int(g["Đã up"].sum())
+    has = int((g["_dlst"] != "NODL").sum())
+    ontime, late, over = int((g["_dlst"] == "ONTIME").sum()), int((g["_dlst"] == "LATE").sum()), int((g["_dlst"] == "OVERDUE").sum())
+    ever = int((g["Từng bị trả về"] if "Từng bị trả về" in g.columns else g["Bị từ chối"]).sum())
+    qc = int(g["Hoàn thành"].sum())
+    return {"Plan giao": n, "Đã up": up, "% đã up": pct(up, n), "Đúng hạn": ontime, "Up trễ": late, "Quá hạn chưa up": over,
+            "% đúng hạn": pct(ontime, has) if has else np.nan, "QC đã duyệt": qc, "% QC duyệt": pct(qc, up),
+            "Chờ QC": int((g["_st"] == "WAIT_QC").sum()), "Đang bị trả về": int(g["Bị từ chối"].sum()),
+            "Từng bị trả về": ever, "Tỷ lệ sai sót %": pct(ever, up)}
+
+
+def kgroup(A, by, label=None):
+    if A is None or A.empty:
+        return pd.DataFrame()
+    rows = []
+    for k, g in A.groupby(by, sort=False):
+        k = k if isinstance(k, tuple) else (k,)
+        rows.append({**dict(zip(by, k)), **kstats(g)})
+    out = pd.DataFrame(rows)
+    if "Lead" in by:
+        out = out.assign(_r=out["Lead"].map(lead_rank)).sort_values(["_r"] + [b for b in by if b != "Lead"]).drop(columns="_r")
+    if label:
+        out = out.rename(columns={by[0]: label})
+    return out.reset_index(drop=True)
+
+
+def staff_stats(A):
+    if A is None or A.empty:
+        return pd.DataFrame()
+    rows = []
+    for nm, g in A.groupby("Người thực hiện"):
+        rows.append({"Nhân sự": nm, "Team": g["Lead"].mode().iloc[0] if len(g) else "", "Số cửa hàng": g["store"].nunique(), **kstats(g)})
+    return pd.DataFrame(rows).sort_values(["Up trễ", "Quá hạn chưa up", "Tỷ lệ sai sót %"], ascending=False).reset_index(drop=True)
+
+
+def qc_stats(A, ref=None):
+    """Hiệu suất QC viên trên các plan Field đã up: duyệt / từ chối / chờ, tồn đọng và thời gian xử lý."""
+    if A is None or A.empty:
+        return pd.DataFrame()
+    f = A[A["Field done"]].copy()
+    if f.empty:
+        return pd.DataFrame()
+    ref = ref if ref is not None else pd.to_datetime(f["Ngày update"], errors="coerce").max()
+    ref = (ref if pd.notna(ref) else today_hcm()).normalize()
+    f["QC viên"] = f["auditor"].replace("", "(chưa giao QC viên)") if "auditor" in f.columns else "(chưa rõ)"
+    th = pd.to_datetime(f["th_date"], errors="coerce")
+    done = f["QC"].eq("DONE") | f["Bị từ chối"]
+    f["_age"] = (ref - th).dt.days.clip(lower=0)
+    f["_ttr"] = (pd.to_datetime(f["Ngày update"], errors="coerce").dt.normalize() - th).dt.days.clip(lower=0)
+    rows = []
+    for q, g in f.groupby("QC viên"):
+        w = g[~done.loc[g.index]]
+        p_ = g[done.loc[g.index]]
+        rows.append({"QC viên": q, "Plan nhận (Field đã up)": len(g), "Đã duyệt": int(g["QC"].eq("DONE").sum()),
+                     "Từ chối": int(g["Bị từ chối"].sum()), "Chờ chấm": len(w), "% đã xử lý": pct(len(p_), len(g)),
+                     "Tỷ lệ từ chối %": pct(int(g["Bị từ chối"].sum()), len(p_)) if len(p_) else np.nan,
+                     "Thời gian xử lý TB (ngày)": round(float(p_["_ttr"].mean()), 1) if len(p_) and p_["_ttr"].notna().any() else np.nan,
+                     "Tồn lâu nhất (ngày)": int(w["_age"].max()) if len(w) and w["_age"].notna().any() else 0,
+                     "Cửa hàng phụ trách": g["store"].nunique()})
+    return pd.DataFrame(rows).sort_values("Chờ chấm", ascending=False).reset_index(drop=True)
+
+
+def store_load(A):
+    """Số plan và khối lượng QC trên mỗi cửa hàng, theo team."""
+    if A is None or A.empty:
+        return pd.DataFrame()
+    rows = []
+    for ld, g in A.groupby("Lead"):
+        n_st = g["store"].nunique()
+        rows.append({"Team": ld, "Số cửa hàng": n_st, "Số plan": len(g), "Plan / cửa hàng": round(len(g) / n_st, 1) if n_st else np.nan,
+                     "Đã up / cửa hàng": round(g["Đã up"].sum() / n_st, 1) if n_st else np.nan,
+                     "QC duyệt / cửa hàng": round(g["Hoàn thành"].sum() / n_st, 1) if n_st else np.nan,
+                     "Chờ QC / cửa hàng": round((g["_st"] == "WAIT_QC").sum() / n_st, 2) if n_st else np.nan})
+    return pd.DataFrame(rows).assign(_r=lambda d: d["Team"].map(lead_rank)).sort_values("_r").drop(columns="_r").reset_index(drop=True)
+
+
+def attention_items(A, team_tab, staff_tab, qc_tab, gap_viol=0, hist=None):
+    """Danh sách điểm cần chú ý cho CEO: (mức độ, nội dung). Mức: 'bad' đỏ, 'warn' cam."""
+    out = []
+    if A is None or A.empty:
+        return out
+    tot = kstats(A)
+    if tot.get("Quá hạn chưa up"):
+        g = A[A["_dlst"] == "OVERDUE"].groupby("Lead").size().sort_values(ascending=False)
+        out.append(("bad", f"{tot['Quá hạn chưa up']} plan đã quá deadline mà Field chưa up · nhiều nhất: "
+                    + ", ".join(f"{k} ({v})" for k, v in g.head(3).items())))
+    if tot.get("Up trễ"):
+        out.append(("warn", f"{tot['Up trễ']} plan Field up sau deadline ({pct(tot['Up trễ'], tot['Đã up']):.1f}% số plan đã up)."))
+    for _, r in team_tab.iterrows():
+        if not pd.isna(r.get("% đúng hạn")) and r["% đúng hạn"] < 80 and r["Plan giao"] >= 10:
+            out.append(("bad" if r["% đúng hạn"] < 60 else "warn", f"Team {r['Team']}: chỉ {r['% đúng hạn']:.0f}% plan hoàn thành đúng deadline."))
+        if not pd.isna(r.get("Tỷ lệ sai sót %")) and r["Tỷ lệ sai sót %"] >= 10 and r["Đã up"] >= 10:
+            out.append(("bad" if r["Tỷ lệ sai sót %"] >= 15 else "warn", f"Team {r['Team']}: tỷ lệ sai sót {r['Tỷ lệ sai sót %']:.1f}% (từ 10% trở lên)."))
+    hm = kgroup(A, ["HM"])
+    if len(hm):
+        w = hm.sort_values("Tỷ lệ sai sót %", ascending=False).iloc[0]
+        if not pd.isna(w["Tỷ lệ sai sót %"]) and w["Tỷ lệ sai sót %"] >= 5:
+            out.append(("warn", f"Hạng mục sai nhiều nhất: {w['HM']} ({w['Tỷ lệ sai sót %']:.1f}% plan đã up từng bị QC trả về)."))
+    if len(staff_tab):
+        bad_s = staff_tab[(staff_tab["Đã up"] >= 5) & (staff_tab["Tỷ lệ sai sót %"] >= 15)]
+        if len(bad_s):
+            out.append(("warn", f"{len(bad_s)} nhân sự Field có tỷ lệ sai sót từ 15%: "
+                        + ", ".join(f"{r['Nhân sự']} ({r['Tỷ lệ sai sót %']:.0f}%)" for _, r in bad_s.head(4).iterrows())))
+    if len(qc_tab):
+        wq = int(qc_tab["Chờ chấm"].sum())
+        old = qc_tab[qc_tab["Tồn lâu nhất (ngày)"] > 3]
+        if wq:
+            out.append(("bad" if len(old) else "warn", f"QC còn {wq} plan chờ chấm" + (
+                f"; tồn quá 3 ngày ở: " + ", ".join(f"{r['QC viên']} ({r['Tồn lâu nhất (ngày)']} ngày)" for _, r in old.head(3).iterrows()) if len(old) else ".")))
+    if gap_viol:
+        out.append(("bad", f"{gap_viol} cửa hàng up Lần 2 khi chưa đủ {GAP_DAYS} ngày sau Lần 1."))
+    if hist and len(hist) >= 2:
+        ks = sorted(hist)
+        a, b = hist[ks[0]].get("_all", {}), hist[ks[-1]].get("_all", {})
+        if a.get("err") is not None and b.get("err") is not None and b["err"] - a["err"] >= 2:
+            out.append(("warn", f"Tỷ lệ sai sót đang tăng: {a['err']:.1f}% ({ks[0][8:]}/{ks[0][5:7]}) → {b['err']:.1f}% ({ks[-1][8:]}/{ks[-1][5:7]})."))
+    if not any(lv == "bad" for lv, _ in out) and not out:
+        out.append(("ok", "Chưa có chỉ số nào vượt ngưỡng cảnh báo."))
+    return sorted(out, key=lambda x: {"bad": 0, "warn": 1, "ok": 2}[x[0]])
+
+
+def _small(s):
+    return {"up": s.get("% đã up"), "ontime": s.get("% đúng hạn"), "err": s.get("Tỷ lệ sai sót %"), "qc": s.get("% QC duyệt"),
+            "late": s.get("Up trễ", 0), "over": s.get("Quá hạn chưa up", 0), "wait": s.get("Chờ QC", 0), "n": s.get("Plan giao", 0)}
+
+
+def record_metrics(month, A):
+    """Lưu ảnh chụp chỉ số của ngày hôm nay (mỗi ngày giữ bản mới nhất). Dữ liệu này dùng vẽ xu hướng và giữ lại tỷ lệ sai sót
+    của tháng kể cả khi raw đã hoàn thành 100% hoặc được thay bằng tháng mới."""
+    if A is None or A.empty or MODE == "payroll":
+        return _jload(METRIC_FILE, {})
+    clean = lambda d: {k: (None if (isinstance(v, float) and math.isnan(v)) else (round(float(v), 2) if v is not None else None))  # noqa: E731
+                       for k, v in d.items()}
+    snap = {"_all": clean(_small(kstats(A)))}
+    for ld, g in A.groupby("Lead"):
+        snap[ld] = clean(_small(kstats(g)))
+    for hm, g in A.groupby("HM"):
+        snap["_hm:" + hm] = clean(_small(kstats(g)))
+    H = _jload(METRIC_FILE, {})
+    day = today_hcm().strftime("%Y-%m-%d")
+    if H.get(month, {}).get(day) != snap:
+        H.setdefault(month, {})[day] = snap
+        if len(H) > 18:  # giữ 18 tháng gần nhất
+            for k in sorted(H)[:-18]:
+                H.pop(k, None)
+        _jsave(METRIC_FILE, H)
+    return H
+
+
+def trend_frame(H, month, key="_all"):
+    rows = [{"Ngày": pd.Timestamp(d), **{k: v for k, v in s.get(key, {}).items()}} for d, s in sorted(H.get(month, {}).items())]
+    return pd.DataFrame(rows)
+
+
+# ---------- Xuất PowerPoint báo cáo tháng (python-pptx, biểu đồ gốc của PowerPoint) ----------
+PPT_C = {"brand": "D70018", "ink": "101828", "muted": "667085", "tint": "F4F5F7", "line": "E4E7EC", "ok": "12B76A",
+         "warn": "F79009", "bad": "F04438", "blue": "2E90FA", "teal": "06AED4", "purple": "7A5AF8", "grey": "98A2B3", "white": "FFFFFF"}
+
+
+def _nz(v, nd=1):
+    try:
+        f = float(v)
+        return None if math.isnan(f) else round(f, nd)
+    except (TypeError, ValueError):
+        return None
+
+
+def _p(v, nd=0):
+    f = _nz(v, nd)
+    return "—" if f is None else (f"{f:.{nd}f}%")
+
+
+def build_month_ppt(rep):
+    """rep: dict chỉ số tháng (xem month_report). Trả về bytes của file .pptx."""
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.dml.color import RGBColor
+    from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+    from pptx.util import Inches, Pt
+
+    rgb = lambda k: RGBColor.from_string(PPT_C.get(k, k))  # noqa: E731
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    blank = prs.slide_layouts[6]
+    FONT = "Arial"
+
+    def text(sl, x, y, w, h, s, size=14, bold=False, color="ink", align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP, name="Text"):
+        tb = sl.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+        tb.name = name
+        tf = tb.text_frame
+        tf.word_wrap, tf.vertical_anchor = True, anchor
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        lines = s if isinstance(s, list) else [s]
+        for i, ln in enumerate(lines):
+            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+            p.alignment = align
+            r = p.add_run()
+            r.text = str(ln)
+            r.font.size, r.font.bold, r.font.name = Pt(size), bold, FONT
+            r.font.color.rgb = rgb(color)
+        return tb
+
+    def title(sl, t, sub=None):
+        text(sl, 0.5, 0.35, 12.3, 0.6, t, 28, True, "ink", name="Title")
+        if sub:
+            text(sl, 0.5, 0.95, 12.3, 0.35, sub, 13, False, "muted", name="Subtitle")
+
+    def notes(sl, s):
+        sl.notes_slide.notes_text_frame.text = s
+
+    def card(sl, x, y, w, h, fill="tint"):
+        shp = sl.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h))
+        shp.adjustments[0] = 0.08
+        shp.fill.solid()
+        shp.fill.fore_color.rgb = rgb(fill)
+        shp.line.fill.background()
+        shp.shadow.inherit = False
+        return shp
+
+    def kpi(sl, x, y, w, h, value, label, color="ink"):
+        card(sl, x, y, w, h)
+        text(sl, x + 0.18, y + 0.15, w - 0.36, 0.65, value, 28, True, color, name="KPI value")
+        text(sl, x + 0.18, y + 0.82, w - 0.36, h - 0.9, label, 11, False, "muted", name="KPI label")
+
+    def table(sl, df, x, y, w, col_w=None, size=11, row_h=0.32, pct_cols=(), hdr="ink"):
+        rows, cols = len(df) + 1, len(df.columns)
+        shp = sl.shapes.add_table(rows, cols, Inches(x), Inches(y), Inches(w), Inches(row_h * rows))
+        tb = shp.table
+        tb.first_row = True
+        cw = col_w or [w / cols] * cols
+        for j, c in enumerate(cw):
+            tb.columns[j].width = Inches(c)
+        for i in range(rows):
+            tb.rows[i].height = Inches(row_h)
+            for j, col in enumerate(df.columns):
+                cell = tb.cell(i, j)
+                if i == 0:
+                    v = col
+                else:
+                    raw = df.iloc[i - 1, j]
+                    v = _p(raw, 1 if "sai" in col.lower() else 0) if col in pct_cols else ("—" if raw is None or (isinstance(raw, float) and math.isnan(raw)) else (f"{int(raw):,}".replace(",", ".") if isinstance(raw, (int, np.integer)) or (isinstance(raw, float) and float(raw).is_integer()) else str(raw)))
+                cell.text = ""
+                p = cell.text_frame.paragraphs[0]
+                numeric_col = len(df) and pd.api.types.is_numeric_dtype(df[col])
+                p.alignment = PP_ALIGN.RIGHT if (j > 0 and (numeric_col or col in pct_cols)) else PP_ALIGN.LEFT
+                r = p.add_run()
+                r.text = str(v)
+                r.font.size, r.font.name, r.font.bold = Pt(size), FONT, i == 0
+                r.font.color.rgb = rgb("white" if i == 0 else "ink")
+                cell.margin_left = cell.margin_right = Inches(0.06)
+                cell.margin_top = cell.margin_bottom = Inches(0.02)
+                cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+                cell.fill.solid()
+                cell.fill.fore_color.rgb = rgb(hdr if i == 0 else ("white" if i % 2 else "tint"))
+        return shp
+
+    def chart(sl, kind, cats, series, x, y, w, h, colors, ttl=None, fmt='0"%"', legend=True, labels=True, maxv=None, label_pos=None):
+        cd = CategoryChartData()
+        cd.categories = [str(c) for c in cats]
+        stacked = kind in (XL_CHART_TYPE.COLUMN_STACKED, XL_CHART_TYPE.BAR_STACKED)
+        for nm, vals in series:
+            cd.add_series(nm, [None if (stacked and not _nz(v)) else _nz(v) for v in vals])
+        gf = sl.shapes.add_chart(kind, Inches(x), Inches(y), Inches(w), Inches(h), cd)
+        ch = gf.chart
+        ch.font.size, ch.font.name = Pt(11), FONT
+        ch.font.color.rgb = rgb("muted")
+        ch.has_title = bool(ttl)
+        if ttl:
+            ch.chart_title.text_frame.text = ttl
+            for p in ch.chart_title.text_frame.paragraphs:
+                for r in p.runs:
+                    r.font.size, r.font.bold, r.font.name = Pt(14), True, FONT
+                    r.font.color.rgb = rgb("ink")
+        ch.has_legend = legend and len(series) > 1
+        if ch.has_legend:
+            ch.legend.position, ch.legend.include_in_layout = XL_LEGEND_POSITION.BOTTOM, False
+            ch.legend.font.size = Pt(11)
+        plot = ch.plots[0]
+        if kind in (XL_CHART_TYPE.COLUMN_CLUSTERED, XL_CHART_TYPE.BAR_CLUSTERED):
+            plot.gap_width, plot.overlap = 60, -10
+        if kind in (XL_CHART_TYPE.COLUMN_STACKED, XL_CHART_TYPE.BAR_STACKED):
+            plot.gap_width, plot.overlap = 60, 100
+        if labels:
+            plot.has_data_labels = True
+            dl = plot.data_labels
+            dl.number_format, dl.number_format_is_linked = fmt, False
+            dl.font.size, dl.font.name = Pt(10), FONT
+            dl.font.color.rgb = rgb("white" if label_pos == XL_LABEL_POSITION.CENTER else "ink")
+            if label_pos is not None:
+                dl.position = label_pos
+        for s, c in zip(plot.series, colors):
+            if kind == XL_CHART_TYPE.LINE_MARKERS:
+                s.format.line.color.rgb = rgb(c)
+                s.format.line.width = Pt(2.5)
+                s.smooth = False
+                s.marker.format.fill.solid()
+                s.marker.format.fill.fore_color.rgb = rgb(c)
+            else:
+                s.format.fill.solid()
+                s.format.fill.fore_color.rgb = rgb(c)
+        va = ch.value_axis
+        va.has_major_gridlines = True
+        va.major_gridlines.format.line.color.rgb = rgb("line")
+        va.format.line.fill.background()
+        va.tick_labels.font.size = Pt(10)
+        va.tick_labels.number_format, va.tick_labels.number_format_is_linked = fmt, False
+        if maxv is not None:
+            va.maximum_scale, va.minimum_scale = maxv, 0
+        ca = ch.category_axis
+        ca.tick_labels.font.size = Pt(11)
+        ca.format.line.color.rgb = rgb("line")
+        return gf
+
+    tot, teams, month = rep["total"], rep["teams"], rep["month_label"]
+
+    # ---------- Slide 1: một trang tổng quan ----------
+    s1 = prs.slides.add_slide(blank)
+    title(s1, f"Báo cáo dự án Audit CellphoneS · {month}",
+          f"Dữ liệu đến {rep['data_date']} · Lần 1 + Lần 2 · Trade Audit, Trade Audit Plus, Mystery · "
+          + f"{tot.get('Plan giao', 0):,} plan".replace(",", "."))
+    ks = [(_p(tot.get("% đã up")), "Plan Field đã up", "ink"),
+          (_p(tot.get("% đúng hạn")), "Hoàn thành đúng deadline", "ok" if (_nz(tot.get("% đúng hạn")) or 0) >= 80 else "bad"),
+          (f"{tot.get('Up trễ', 0):,}".replace(",", "."), "Plan up trễ deadline", "warn" if tot.get("Up trễ") else "ink"),
+          (f"{tot.get('Quá hạn chưa up', 0):,}".replace(",", "."), "Quá deadline chưa up", "bad" if tot.get("Quá hạn chưa up") else "ink"),
+          (_p(tot.get("Tỷ lệ sai sót %"), 1), "Tỷ lệ sai sót (QC trả về)", "bad" if (_nz(tot.get("Tỷ lệ sai sót %")) or 0) >= 10 else "ink"),
+          (f"{tot.get('Chờ QC', 0):,}".replace(",", "."), "Plan chờ QC chấm", "warn" if tot.get("Chờ QC") else "ink")]
+    kw, gap = (12.333 - 5 * 0.2) / 6, 0.2
+    for i, (v, lb, c) in enumerate(ks):
+        kpi(s1, 0.5 + i * (kw + gap), 1.5, kw, 1.35, v, lb, c)
+    text(s1, 0.5, 3.15, 7.6, 0.35, "Kết quả theo team (Lần 1 + Lần 2)", 16, True, name="Section")
+    tt = teams[["Team", "Plan giao", "% đã up", "% đúng hạn", "Up trễ", "Quá hạn chưa up", "Tỷ lệ sai sót %", "% QC duyệt"]].copy()
+    tt = tt.rename(columns={"Quá hạn chưa up": "Quá hạn", "Tỷ lệ sai sót %": "% sai sót"})
+    tt = tt.rename(columns={"% QC duyệt": "% QC"})
+    table(s1, tt.head(6), 0.5, 3.6, 7.6, [1.95, 0.85, 0.8, 1.05, 0.7, 0.8, 0.8, 0.65], 11, 0.36,
+          pct_cols=("% đã up", "% đúng hạn", "% sai sót", "% QC"))
+    hmt1 = rep["hm"].set_index("HM")
+    hm_list = [h for h in HM3 if h in hmt1.index]
+    if hm_list:
+        y_hm = 3.6 + 0.36 * (min(len(tt), 6) + 1) + 0.3
+        if y_hm + 1.05 <= 7.1:
+            wv = (7.6 - 0.2 * (len(hm_list) - 1)) / len(hm_list)
+            for i, h in enumerate(hm_list):
+                r = hmt1.loc[h]
+                v = _nz(r["Tỷ lệ sai sót %"])
+                card(s1, 0.5 + i * (wv + 0.2), y_hm, wv, 1.0)
+                text(s1, 0.68 + i * (wv + 0.2), y_hm + 0.12, wv - 0.36, 0.45, _p(v, 1), 22, True, "bad" if (v or 0) >= 10 else "ink", name="HM error")
+                text(s1, 0.68 + i * (wv + 0.2), y_hm + 0.6, wv - 0.36, 0.35, f"Sai sót {h}", 11, False, "muted", name="HM label")
+    card(s1, 8.45, 3.15, 4.38, 3.85)
+    text(s1, 8.7, 3.3, 3.9, 0.35, "Cần chú ý", 16, True, name="Attention title")
+    yy = 3.8
+    for lv, msg in rep["attention"][:5]:
+        dot = s1.shapes.add_shape(MSO_SHAPE.OVAL, Inches(8.72), Inches(yy + 0.07), Inches(0.14), Inches(0.14))
+        dot.fill.solid()
+        dot.fill.fore_color.rgb = rgb({"bad": "bad", "warn": "warn"}.get(lv, "ok"))
+        dot.line.fill.background()
+        short = msg if len(msg) <= 120 else msg[:117] + "…"
+        text(s1, 8.98, yy, 3.7, 0.62, short, 11, False, "ink", name="Attention item")
+        yy += 0.63
+    notes(s1, "Tỷ lệ đã up = plan Field đã upload / plan được giao. Đúng deadline = plan up đến hết ngày deadline / plan có deadline. "
+              "Tỷ lệ sai sót = plan từng bị QC trả về / plan đã up (kể cả plan đã bổ sung xong).")
+
+    # ---------- Slide 2: team theo Lần 1 / Lần 2 ----------
+    s2 = prs.slides.add_slide(blank)
+    title(s2, "Hiệu quả từng team theo Lần 1 và Lần 2", "Tỷ lệ hoàn thành đúng deadline của mỗi đợt; bảng bên phải là số liệu chi tiết")
+    tr = rep["team_round"]
+    tn = list(teams["Team"])
+    ser = []
+    for rd in ("Lần 1", "Lần 2"):
+        d = tr[tr["Đợt"] == rd].set_index("Team")
+        if len(d):
+            ser.append((f"{rd} · % đúng hạn", [d["% đúng hạn"].get(t) for t in tn]))
+    chart(s2, XL_CHART_TYPE.COLUMN_CLUSTERED, tn, ser, 0.5, 1.5, 6.3, 5.5, ["brand", "ink"], "% hoàn thành đúng deadline", maxv=100,
+          label_pos=XL_LABEL_POSITION.OUTSIDE_END)
+    t2 = tr[["Team", "Đợt", "Plan giao", "% đã up", "% đúng hạn", "Up trễ", "Tỷ lệ sai sót %"]].rename(
+        columns={"Tỷ lệ sai sót %": "% sai", "Plan giao": "Plan", "% đã up": "% up", "% đúng hạn": "% đúng hạn", "Up trễ": "Trễ"})
+    table(s2, t2.head(12), 7.1, 1.6, 5.73, [1.6, 0.65, 0.55, 0.6, 0.95, 0.5, 0.88], 11, 0.38, pct_cols=("% up", "% đúng hạn", "% sai"))
+    notes(s2, "Lần 1 / Lần 2 là hai đợt chấm của tháng. Mystery tính ở Lần 1.")
+
+    # ---------- Slide 3: sai sót theo 3 hạng mục ----------
+    s3 = prs.slides.add_slide(blank)
+    title(s3, "Tỷ lệ sai sót theo 3 hạng mục", "Plan đã up từng bị QC trả về / plan đã up · tính cả plan đã bổ sung xong")
+    th = rep["team_hm"]
+    ser = []
+    for hm in HM3:
+        d = th[th["HM"] == hm].set_index("Team")
+        if len(d):
+            ser.append((hm, [d["Tỷ lệ sai sót %"].get(t) for t in tn]))
+    chart(s3, XL_CHART_TYPE.COLUMN_CLUSTERED, tn, ser, 0.5, 1.5, 8.6, 5.5, ["blue", "teal", "warn"], "% sai sót theo team và hạng mục",
+          fmt='0.0"%"', label_pos=XL_LABEL_POSITION.OUTSIDE_END)
+    hmt = rep["hm"].set_index("HM")
+    for i, hm in enumerate([h for h in HM3 if h in hmt.index]):
+        r = hmt.loc[hm]
+        kpi(s3, 9.45, 1.5 + i * 1.85, 3.38, 1.6, _p(r["Tỷ lệ sai sót %"], 1),
+            f"{hm}: {int(r['Từng bị trả về'])}/{int(r['Đã up'])} plan đã up bị trả về",
+            "bad" if (_nz(r["Tỷ lệ sai sót %"]) or 0) >= 10 else "ink")
+
+    # ---------- Slide 4: deadline ----------
+    s4 = prs.slides.add_slide(blank)
+    title(s4, "Tiến độ so với deadline", "Số plan đúng hạn, up trễ, quá hạn chưa up theo team")
+    dsr = rep["dl_team"]
+    tr_ = tn[::-1]
+    ser = [(lb, [dsr.loc[t, k] if t in dsr.index else 0 for t in tr_]) for k, lb in
+           (("ONTIME", "Đúng hạn"), ("LATE", "Up trễ"), ("OVERDUE", "Quá hạn chưa up"), ("PENDING", "Chưa đến hạn"))]
+    ser = [x for x in ser if any(v for v in x[1])]
+    chart(s4, XL_CHART_TYPE.BAR_STACKED, tr_, ser, 0.5, 1.5, 7.4, 5.5, ["ok", "warn", "bad", "grey"], "Số plan theo tình trạng deadline",
+          fmt="0", label_pos=XL_LABEL_POSITION.CENTER)
+    dh = rep["dl_hm"]
+    dh = dh[[c for c in dh.columns if c == "Hạng mục · đợt" or dh[c].sum() > 0]]
+    table(s4, dh, 8.2, 1.6, 4.63, [1.75] + [(4.63 - 1.75) / max(len(dh.columns) - 1, 1)] * (len(dh.columns) - 1), 11, 0.4)
+    text(s4, 8.2, 1.6 + 0.4 * (len(dh) + 1) + 0.25, 4.63, 1.6,
+         [f"Deadline áp dụng: {rep['dl_text']}", "Up trễ = ngày thực hiện sau deadline. Quá hạn = đã qua deadline mà Field chưa up."], 11, False, "muted",
+         name="Deadline note")
+
+    # ---------- Slide 5: nhân sự ----------
+    s5 = prs.slides.add_slide(blank)
+    title(s5, "Nhân sự Field cần theo dõi", "Xếp theo số plan up trễ, quá hạn và tỷ lệ sai sót")
+    stf = rep["staff"]
+    if len(stf):
+        top = stf.head(12)[["Nhân sự", "Team", "Plan giao", "% đã up", "Up trễ", "Quá hạn chưa up", "Tỷ lệ sai sót %"]].rename(
+            columns={"Quá hạn chưa up": "Quá hạn", "Tỷ lệ sai sót %": "% sai sót"})
+        table(s5, top, 0.5, 1.5, 7.5, [2.0, 1.75, 0.8, 0.8, 0.65, 0.75, 0.75], 10, 0.36, pct_cols=("% đã up", "% sai sót"))
+        e = stf[stf["Đã up"] >= 5].sort_values("Tỷ lệ sai sót %", ascending=False).head(8)
+        if len(e):
+            chart(s5, XL_CHART_TYPE.BAR_CLUSTERED, list(e["Nhân sự"])[::-1], [("% sai sót", list(e["Tỷ lệ sai sót %"])[::-1])],
+                  8.3, 1.5, 4.53, 5.5, ["bad"], "Sai sót cao nhất (≥ 5 plan up)", fmt='0.0"%"', legend=False,
+                  label_pos=XL_LABEL_POSITION.OUTSIDE_END)
+    else:
+        text(s5, 0.5, 1.6, 12, 0.5, "Chưa có dữ liệu nhân sự.", 14)
+
+    # ---------- Slide 6: QC ----------
+    s6 = prs.slides.add_slide(blank)
+    title(s6, "Hiệu suất QC", "Khối lượng, tồn đọng, thời gian xử lý của từng QC viên và số plan trên mỗi cửa hàng")
+    qc = rep["qc"]
+    if len(qc):
+        q8 = qc.head(8)
+        chart(s6, XL_CHART_TYPE.BAR_STACKED, list(q8["QC viên"])[::-1],
+              [("Đã duyệt", list(q8["Đã duyệt"])[::-1]), ("Từ chối", list(q8["Từ chối"])[::-1]), ("Chờ chấm", list(q8["Chờ chấm"])[::-1])],
+              0.5, 1.5, 6.2, 5.5, ["ok", "bad", "warn"], "Plan theo QC viên", fmt="0", label_pos=XL_LABEL_POSITION.CENTER)
+        qt = q8[["QC viên", "Chờ chấm", "% đã xử lý", "Thời gian xử lý TB (ngày)", "Tồn lâu nhất (ngày)"]].rename(
+            columns={"Thời gian xử lý TB (ngày)": "Xử lý TB", "Tồn lâu nhất (ngày)": "Tồn lâu", "% đã xử lý": "% xử lý"})
+        table(s6, qt, 7.0, 1.6, 5.83, [2.05, 0.95, 0.95, 0.95, 0.93], 11, 0.36, pct_cols=("% xử lý",))
+        text(s6, 7.0, 1.6 + 0.36 * (len(qt) + 1) + 0.05, 5.83, 0.3, "Xử lý TB, Tồn lâu: tính bằng ngày", 10, False, "muted", name="QC note")
+        sl_ = rep["store_load"]
+        if len(sl_):
+            y0 = 1.6 + 0.36 * (len(qt) + 1) + 0.5
+            table(s6, sl_[["Team", "Số cửa hàng", "Plan / cửa hàng", "QC duyệt / cửa hàng"]].rename(
+                columns={"Số cửa hàng": "Cửa hàng", "Plan / cửa hàng": "Plan / CH", "QC duyệt / cửa hàng": "QC duyệt / CH"}),
+                7.0, y0, 5.83, [2.05, 1.1, 1.3, 1.38], 11, 0.36)
+    else:
+        text(s6, 0.5, 1.6, 12, 0.5, "Chưa có dữ liệu QC.", 14)
+
+    # ---------- Slide 7: xu hướng ----------
+    s7 = prs.slides.add_slide(blank)
+    title(s7, "Xu hướng trong tháng", "Ảnh chụp chỉ số mỗi ngày dashboard được mở · giữ lại kể cả khi dữ liệu đã hoàn thành 100%")
+    tf_ = rep["trend"]
+    if len(tf_) >= 2:
+        cats = [d.strftime("%d/%m") for d in tf_["Ngày"]]
+        chart(s7, XL_CHART_TYPE.LINE_MARKERS, cats, [("% đã up", list(tf_["up"])), ("% đúng hạn", list(tf_["ontime"])),
+                                                     ("% QC duyệt", list(tf_["qc"]))],
+              0.5, 1.5, 8.2, 5.5, ["ink", "ok", "blue"], "Tiến độ (%)", maxv=100, labels=False)
+        chart(s7, XL_CHART_TYPE.LINE_MARKERS, cats, [("% sai sót", list(tf_["err"]))], 9.0, 1.5, 3.83, 5.5, ["bad"], "Tỷ lệ sai sót (%)",
+              fmt='0.0"%"', legend=False, labels=False)
+    else:
+        text(s7, 0.5, 1.7, 12, 1.0, ["Chưa đủ dữ liệu xu hướng (cần ít nhất 2 ngày ghi nhận).",
+                                     "App tự lưu chỉ số mỗi ngày khi Quản trị mở dashboard."], 14, False, "muted")
+    buf = io.BytesIO()
+    prs.save(buf)
+    return buf.getvalue()
+
+
+def month_report(rounds, dl):
+    A = report_frame(rounds, dl)
+    month = report_month(rounds)
+    if A.empty:
+        return {"A": A, "month": month}
+    teams = kgroup(A, ["Lead"], "Team")
+    team_round = kgroup(A, ["Lead", "Đợt"], "Team")
+    team_hm = kgroup(A, ["Lead", "HM"], "Team")
+    hm = kgroup(A, ["HM"])
+    hm = hm.assign(_o=hm["HM"].map({h: i for i, h in enumerate(HM3)})).sort_values("_o").drop(columns="_o").reset_index(drop=True)
+    staff = staff_stats(A)
+    qc = qc_stats(A)
+    dl_team = A.groupby(["Lead", "_dlst"]).size().unstack(fill_value=0).reindex(columns=["ONTIME", "LATE", "OVERDUE", "PENDING", "NODL"], fill_value=0)
+    dh = A.groupby(["HM", "Đợt", "_dlst"]).size().unstack(fill_value=0).reindex(columns=["ONTIME", "LATE", "OVERDUE", "PENDING"], fill_value=0).reset_index()
+    dh = dh.assign(_o=dh["HM"].map({h: i for i, h in enumerate(HM3)})).sort_values(["_o", "Đợt"]).drop(columns="_o")
+    dl_hm = pd.DataFrame({"Hạng mục · đợt": dh["HM"] + " · " + dh["Đợt"].str.replace("Lần ", "L"), "Đúng hạn": dh["ONTIME"].values,
+                          "Up trễ": dh["LATE"].values, "Quá hạn": dh["OVERDUE"].values, "Chưa đến hạn": dh["PENDING"].values})
+    G = round_gap_df(GAP_DAYS)
+    gapv = int(G.loc[G["Tình trạng"] == GAP_VIOL, "Mã cửa hàng"].nunique()) if len(G) else 0
+    H = record_metrics(month, A)
+    dts = [P["Ngày dữ liệu"].max() for P in rounds.values() if "Ngày dữ liệu" in P.columns]
+    dts = [d for d in dts if pd.notna(d)]
+    names = dict(DL_KEYS)
+    dl_text = "; ".join(f"{names[k].split(' (')[0]}: {pd.Timestamp(v):%d/%m}" for k, v in dl.items() if v) or "chưa nhập"
+    y, m = month.split("-")
+    return {"A": A, "month": month, "month_label": f"Tháng {m}/{y}", "total": kstats(A), "teams": teams, "team_round": team_round,
+            "team_hm": team_hm, "hm": hm, "staff": staff, "qc": qc, "store_load": store_load(A), "dl_team": dl_team, "dl_hm": dl_hm,
+            "gap": gapv, "hist": H, "trend": trend_frame(H, month), "dl_text": dl_text,
+            "data_date": max(dts).strftime("%d/%m/%Y") if dts else today_hcm().strftime("%d/%m/%Y"),
+            "attention": attention_items(A, teams, staff, qc, gapv, H.get(month))}
+
+
+DL_COLORS = {"Đúng hạn": "#12b76a", "Up trễ": "#f79009", "Quá hạn chưa up": "#f04438", "Chưa đến hạn": "#98a2b3", "Chưa có deadline": "#d0d5dd"}
+KPCT = ["% đã up", "% đúng hạn", "% QC duyệt", "Tỷ lệ sai sót %"]
+
+
+def ceo_view():
+    rounds = report_rounds()
+    H_all = _jload(METRIC_FILE, {})
+    if not rounds:
         welcome("Lần 1 / Lần 2")
+        if H_all:
+            section("Lịch sử chỉ số các tháng đã lưu")
+            _ceo_trend(H_all, None)
         return
-    df = pd.concat(frames, ignore_index=True)
-    show_df(df, column_config=PCT_CFG(["% CPS", "% DTV", "% Mystery", "% Plus", "% KPI tổng (CPS+DTV+Mystery)"]))
-    fig = px.bar(df, x="Lead", y="% KPI tổng (CPS+DTV+Mystery)", color="Đợt", barmode="group",
-                 title="KPI tổng theo Lead và theo đợt (%)")
-    fig.update_traces(texttemplate="%{y:.0f}%", textangle=0, textposition="outside")
-    show_chart(fig)
+    month = report_month(rounds)
+    y, m = month.split("-")
+    RC = _jload(REPORT_FILE, {})
+    dl = dict(RC.get(month, {}))
+    with st.expander(f"🗓️ Deadline tháng {m}/{y} (để tính plan trễ / đúng hạn)" + ("" if any(dl.values()) else " · CHƯA NHẬP"),
+                     expanded=not any(dl.values())):
+        st.caption("Plan có ngày thực hiện SAU ngày deadline là up trễ. Đã qua deadline mà chưa up là quá hạn.")
+        cs = st.columns(4)
+        new = {}
+        for c, (k, lab) in zip(cs, DL_KEYS):
+            v = pd.to_datetime(dl.get(k), errors="coerce")
+            d = c.date_input(lab, value=None if pd.isna(v) else v.date(), format="DD/MM/YYYY", key=f"dl_{month}_{k}")
+            new[k] = d.isoformat() if d else ""
+        if st.button("💾 Lưu deadline", type="primary", key=f"dl_save_{month}"):
+            RC[month] = new
+            _jsave(REPORT_FILE, RC)
+            st.rerun()
+    rep = month_report(rounds, dl)
+    if rep["A"].empty:
+        st.info("Chưa có plan nào trong dữ liệu.")
+        return
+    tot = rep["total"]
+    section(f"Cần chú ý · {rep['month_label']}", f"Dữ liệu đến {rep['data_date']} · deadline: {rep['dl_text']}")
+    for lv, msg in rep["attention"]:
+        (st.error if lv == "bad" else st.warning if lv == "warn" else st.success)(("🔴 " if lv == "bad" else "🟠 " if lv == "warn" else "✅ ") + msg)
+    cards = [kpi_card("Plan giao (L1 + L2)", f"{tot['Plan giao']:,}".replace(",", "."), "3 hạng mục"),
+             kpi_card("Field đã up", _p(tot["% đã up"]), f"{tot['Đã up']:,} plan".replace(",", "."), tot["% đã up"]),
+             kpi_card("Đúng deadline", _p(tot["% đúng hạn"]), "trên plan có deadline", tot["% đúng hạn"]),
+             kpi_card("Up trễ", tot["Up trễ"], "plan up sau deadline", None, bad=bool(tot["Up trễ"])),
+             kpi_card("Quá hạn chưa up", tot["Quá hạn chưa up"], "đã qua deadline", None, bad=bool(tot["Quá hạn chưa up"])),
+             kpi_card("Tỷ lệ sai sót", _p(tot["Tỷ lệ sai sót %"], 1), f"{tot['Từng bị trả về']} plan từng bị trả về", None,
+                      bad=bool((_nz(tot["Tỷ lệ sai sót %"]) or 0) >= 10)),
+             kpi_card("QC đã duyệt", _p(tot["% QC duyệt"]), "trên plan đã up", tot["% QC duyệt"]),
+             kpi_card("Chờ QC chấm", tot["Chờ QC"], "plan Field đã up", None, bad=bool(tot["Chờ QC"]))]
+    st.markdown('<div class="kpi-row compact">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+    T = st.tabs(["🏁 Team & đợt", "⏰ Deadline", "⚠️ Sai sót 3 hạng mục", "👥 Nhân sự Field", "🔎 QC", "📈 Xu hướng", "📥 Báo cáo PPT"])
+    tn = list(rep["teams"]["Team"])
+    with T[0]:
+        show_df(rep["teams"], column_config=PCT_CFG(KPCT))
+        a, b = st.columns(2)
+        with a:
+            tr = rep["team_round"]
+            fig = px.bar(tr, x="Team", y="% đúng hạn", color="Đợt", barmode="group", text_auto=".0f", title="% hoàn thành đúng deadline · Lần 1 vs Lần 2",
+                         color_discrete_map={"Lần 1": "#d70018", "Lần 2": "#101828"}, category_orders={"Team": tn})
+            show_chart(fig)
+        with b:
+            fig = px.bar(tr, x="Team", y="% đã up", color="Đợt", barmode="group", text_auto=".0f", title="% Field đã up · Lần 1 vs Lần 2",
+                         color_discrete_map={"Lần 1": "#d70018", "Lần 2": "#101828"}, category_orders={"Team": tn})
+            show_chart(fig)
+        section("Chi tiết team × đợt × hạng mục")
+        show_df(kgroup(rep["A"], ["Lead", "Đợt", "HM"], "Team"), height=420, column_config=PCT_CFG(KPCT))
+        with st.expander("KPI cửa hàng đủ hạng mục theo đợt (như CEO View cũ)"):
+            frames = []
+            for label, P in rounds.items():
+                ls = analyze(P, label)[3]
+                ls.insert(0, "Đợt", label)
+                frames.append(ls)
+            if frames:
+                show_df(pd.concat(frames, ignore_index=True), column_config=PCT_CFG(["% CPS", "% DTV", "% Mystery", "% Plus", "% KPI tổng (CPS+DTV+Mystery)"]))
+    with T[1]:
+        if not any(dl.values()):
+            st.warning("Chưa nhập deadline của tháng nên chưa tính được plan trễ / đúng hạn. Nhập ở mục 🗓️ Deadline phía trên.")
+        dt = rep["dl_team"].rename(columns={k: v.split(" ", 1)[1] for k, v in DL_LABEL.items()}).reset_index().rename(columns={"Lead": "Team"})
+        long = dt.melt(id_vars="Team", var_name="Tình trạng", value_name="Số plan")
+        fig = px.bar(long, x="Team", y="Số plan", color="Tình trạng", barmode="stack", text_auto=True, title="Plan theo tình trạng deadline",
+                     color_discrete_map=DL_COLORS, category_orders={"Team": tn})
+        show_chart(fig)
+        show_df(rep["dl_hm"])
+        A = rep["A"]
+        lt = A[A["_dlst"].isin(["LATE", "OVERDUE"])].sort_values("Trễ (ngày)", ascending=False)
+        section(f"Plan up trễ / quá hạn ({len(lt)})")
+        if len(lt):
+            out = pd.DataFrame({"Team": lt["Lead"], "Mã cửa hàng": lt["store"], "Đợt": lt["Đợt"], "Hạng mục": lt["HM"], "Tên plan": lt["Tên Plan"],
+                                "Người thực hiện": lt["Người thực hiện"], "Deadline": lt["Deadline"].dt.strftime("%d/%m/%Y"),
+                                "Ngày thực hiện": pd.to_datetime(lt["th_date"], errors="coerce").dt.strftime("%d/%m/%Y").fillna("chưa up"),
+                                "Tình trạng": lt["_dlst"].map(DL_LABEL), "Trễ (ngày)": lt["Trễ (ngày)"].astype(int)})
+            show_df(out, height=400)
+            dl_button(out, "Plan_tre_deadline", f"Plan_tre_deadline_{month}.xlsx", "dl_ceo_late")
+        else:
+            st.success("Không có plan nào trễ deadline.")
+    with T[2]:
+        hm = rep["hm"]
+        st.markdown('<div class="kpi-row compact">' + "".join(
+            kpi_card(f"Sai sót · {r['HM']}", _p(r["Tỷ lệ sai sót %"], 1), f"{r['Từng bị trả về']}/{r['Đã up']} plan đã up", None,
+                     bad=bool((_nz(r["Tỷ lệ sai sót %"]) or 0) >= 10)) for _, r in hm.iterrows()) + "</div>", unsafe_allow_html=True)
+        th = rep["team_hm"]
+        fig = px.bar(th, x="Team", y="Tỷ lệ sai sót %", color="HM", barmode="group", text_auto=".1f", title="Tỷ lệ sai sót theo team và hạng mục (%)",
+                     color_discrete_map=HM3_COLORS, category_orders={"Team": tn, "HM": HM3})
+        show_chart(fig)
+        show_df(th, column_config=PCT_CFG(KPCT))
+        st.caption("Tỷ lệ sai sót = plan Field đã up từng bị QC trả về / plan đã up. App lưu lịch sử trả bài và chỉ số mỗi ngày lên GitHub, "
+                   "nên tỷ lệ này vẫn giữ khi plan đã được bổ sung xong hoặc dữ liệu đạt 100%.")
+    with T[3]:
+        stf = rep["staff"]
+        tsel = st.selectbox("Team", ["Tất cả"] + tn, key="ceo_staff_team")
+        v = stf if tsel == "Tất cả" else stf[stf["Team"] == tsel]
+        a, b = st.columns(2)
+        with a:
+            e = v[v["Đã up"] >= 5].sort_values("Tỷ lệ sai sót %", ascending=False).head(12)
+            if len(e):
+                show_chart(px.bar(e, x="Nhân sự", y="Tỷ lệ sai sót %", color="Team", text_auto=".1f", title="Tỷ lệ sai sót cao nhất (từ 5 plan đã up)"))
+        with b:
+            lv = v.assign(_l=v["Up trễ"] + v["Quá hạn chưa up"]).sort_values("_l", ascending=False).head(12)
+            lv = lv[lv["_l"] > 0]
+            if len(lv):
+                show_chart(px.bar(lv.melt(id_vars="Nhân sự", value_vars=["Up trễ", "Quá hạn chưa up"], var_name="Loại", value_name="Số plan"),
+                                  x="Nhân sự", y="Số plan", color="Loại", barmode="stack", text_auto=True, title="Plan trễ / quá hạn nhiều nhất",
+                                  color_discrete_map={"Up trễ": "#f79009", "Quá hạn chưa up": "#f04438"}))
+        show_df(v, height=420, column_config=PCT_CFG(KPCT))
+        dl_button(v, "Nhan_su_Field", f"Nhan_su_Field_{month}.xlsx", "dl_ceo_staff")
+    with T[4]:
+        qc = rep["qc"]
+        if qc.empty:
+            st.info("Chưa có plan nào Field up để QC.")
+        else:
+            a, b = st.columns([3, 2])
+            with a:
+                show_chart(px.bar(qc.melt(id_vars="QC viên", value_vars=["Đã duyệt", "Từ chối", "Chờ chấm"], var_name="Kết quả", value_name="Số plan"),
+                                  x="QC viên", y="Số plan", color="Kết quả", barmode="stack", text_auto=True, title="Khối lượng và tồn đọng từng QC viên",
+                                  color_discrete_map={"Đã duyệt": "#12b76a", "Từ chối": "#f04438", "Chờ chấm": "#f79009"}))
+            with b:
+                show_chart(px.bar(qc, x="QC viên", y="Thời gian xử lý TB (ngày)", text_auto=".1f", title="Thời gian xử lý trung bình (ngày)",
+                                  color_discrete_sequence=["#7a5af8"]))
+            show_df(qc, column_config=PCT_CFG(["% đã xử lý", "Tỷ lệ từ chối %"]))
+            section("Số plan và khối lượng QC trên mỗi cửa hàng")
+            show_df(rep["store_load"])
+    with T[5]:
+        _ceo_trend(rep["hist"], month)
+    with T[6]:
+        st.caption("File PowerPoint 7 slide: (1) tổng quan một trang kèm điểm cần chú ý, (2) team theo Lần 1 / Lần 2, (3) sai sót 3 hạng mục, "
+                   "(4) deadline, (5) nhân sự Field, (6) QC, (7) xu hướng. Biểu đồ là biểu đồ gốc của PowerPoint, sửa được trực tiếp.")
+        try:
+            import pptx  # noqa: F401
+            ok_pptx = True
+        except ImportError:
+            ok_pptx = False
+            st.error("Máy chủ chưa có thư viện python-pptx. Thêm một dòng `python-pptx` vào file requirements.txt trên GitHub rồi Reboot app.")
+        if ok_pptx and st.button("🧾 Tạo file báo cáo PPT", type="primary", key="ceo_ppt_btn"):
+            with st.spinner("Đang tạo slide..."):
+                st.session_state["ceo_ppt"] = (month, build_month_ppt(rep))
+        got = st.session_state.get("ceo_ppt")
+        if got and got[0] == month:
+            st.download_button(f"📥 Tải báo cáo {rep['month_label']} (.pptx)", data=got[1], file_name=f"Bao_cao_Audit_CellphoneS_{month}.pptx",
+                               mime="application/vnd.openxmlformats-officedocument.presentationml.presentation", key="ceo_ppt_dl")
+
+
+def _ceo_trend(H, month):
+    months = sorted(H, reverse=True)
+    if not months:
+        st.info("Chưa có lịch sử chỉ số. App tự lưu mỗi ngày khi Quản trị mở CEO View.")
+        return
+    mm = st.selectbox("Tháng", months, index=months.index(month) if month in months else 0, format_func=lambda k: f"Tháng {k[5:]}/{k[:4]}",
+                      key="ceo_trend_month")
+    keys = sorted({k for d in H[mm].values() for k in d if not k.startswith("_")}, key=lead_rank)
+    who = st.selectbox("Phạm vi", ["Toàn dự án"] + keys + [f"Hạng mục: {h}" for h in HM3], key="ceo_trend_who")
+    key = "_all" if who == "Toàn dự án" else ("_hm:" + who.split(": ", 1)[1] if who.startswith("Hạng mục") else who)
+    tf = trend_frame(H, mm, key)
+    if len(tf) < 2:
+        st.info("Cần ít nhất 2 ngày ghi nhận để vẽ xu hướng. App lưu chỉ số mỗi ngày Quản trị mở CEO View.")
+        if len(tf):
+            show_df(tf)
+        return
+    lab = {"up": "% đã up", "ontime": "% đúng hạn", "qc": "% QC duyệt", "err": "Tỷ lệ sai sót %"}
+    a, b = st.columns([3, 2])
+    with a:
+        l1 = tf.melt(id_vars="Ngày", value_vars=["up", "ontime", "qc"], var_name="Chỉ số", value_name="%")
+        l1["Chỉ số"] = l1["Chỉ số"].map(lab)
+        fig = px.line(l1, x="Ngày", y="%", color="Chỉ số", markers=True, title=f"Tiến độ · {who}",
+                      color_discrete_map={"% đã up": "#101828", "% đúng hạn": "#12b76a", "% QC duyệt": "#2e90fa"})
+        fig.update_yaxes(range=[0, 105])
+        show_chart(fig)
+    with b:
+        fig = px.line(tf, x="Ngày", y="err", markers=True, title=f"Tỷ lệ sai sót % · {who}", color_discrete_sequence=["#f04438"])
+        show_chart(fig)
+    if who == "Toàn dự án" and keys:
+        rows = [{"Ngày": pd.Timestamp(d), "Team": k, "% đúng hạn": s.get(k, {}).get("ontime"), "Tỷ lệ sai sót %": s.get(k, {}).get("err")}
+                for d, s in sorted(H[mm].items()) for k in keys]
+        tdf = pd.DataFrame(rows)
+        c1, c2 = st.columns(2)
+        with c1:
+            show_chart(px.line(tdf, x="Ngày", y="% đúng hạn", color="Team", markers=True, title="% đúng hạn theo team"))
+        with c2:
+            show_chart(px.line(tdf, x="Ngày", y="Tỷ lệ sai sót %", color="Team", markers=True, title="Tỷ lệ sai sót theo team"))
 
 
 if MODE == "payroll":
