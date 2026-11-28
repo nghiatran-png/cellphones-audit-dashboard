@@ -5,3 +5,6 @@ xlsxwriter
 requests
 plotly
 xlrd
+python-pptx
+xlsxwriter
+openpyxl
