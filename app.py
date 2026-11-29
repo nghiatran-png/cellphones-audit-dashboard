@@ -7143,6 +7143,11 @@ def pr_compute(parts, month, source, only_qc, region_items):
 
 def partner_report_ui():
     import partner_report as pr
+    _v = getattr(pr, "__version__", None)
+    if _v:
+        st.caption(f"Phiên bản module báo cáo đối tác: {_v}")
+    else:
+        st.error("File partner_report.py trên GitHub là BẢN CŨ (chỉ ra 11–12 slide). Hãy upload lại partner_report.py mới nhất rồi Reboot app.")
     section("📑 Báo cáo đối tác có so sánh với tháng trước",
             "Nạp slide báo cáo tháng trước; hệ thống tự lấy dữ liệu tháng hiện tại, tính cùng công thức và xuất PPT 33 slide kèm cột so sánh")
     c1, c2 = st.columns(2)
