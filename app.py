@@ -30,7 +30,7 @@ import streamlit as st
 st.set_page_config(page_title="CellphoneS Audit Platform", page_icon="📱",
                    layout="wide", initial_sidebar_state="auto")
 
-APP_VERSION = "8.0.0"
+APP_VERSION = "8.1.0"
 CPS_ITEMS = ["Demo", "Tủ máy", "Vách/Đảo", "CellphoneS"]
 DTV_ITEMS = ["Trade Audit DTV"]
 PLUS_ITEMS = [f"Plus {i}" for i in range(1, 6)]
@@ -1481,7 +1481,7 @@ def verify_login(email, pw):
 # =====================================================================
 GH_FILES = {"users_live.csv", "login_log.json", "reset_requests.json", "requests.json", "reject_history.json",
             "store_lead_override.csv", "salary_periods.json", "salary_config.json", "salary_roster.csv", ".emergency_done",
-            "report_config.json", "metrics_history.json", "raw_l1.xlsx", "raw_l2.xlsx", "nhan_su_upload.xlsx", "nhan_su_upload.xls", "nhan_su_upload.csv"}
+            "report_config.json", "metrics_history.json", "raw_l1.xlsx", "raw_l2.xlsx", "nhan_su_upload.xlsx", "nhan_su_upload.xls", "nhan_su_upload.csv", "prev_month_report.pptx", "report_month.xlsx"}
 GH_MIN_GAP = {"login_log.json": 600}
 PAYROLL_RAW_PREFIX = "payroll_raw_"   # raw cả tháng nạp riêng cho từng kỳ lương: payroll_raw_2026-10_1.xlsx
 
@@ -7122,6 +7122,103 @@ DL_COLORS = {"Đúng hạn": "#12b76a", "Up trễ": "#f79009", "Quá hạn chưa
 KPCT = ["% đã up", "% đúng hạn", "% QC duyệt", "Tỷ lệ sai sót %"]
 
 
+PREV_PPT = DATA_DIR / "prev_month_report.pptx"   # slide báo cáo THÁNG TRƯỚC (Quản trị nạp một lần mỗi tháng)
+MONTH_XLSX = DATA_DIR / "report_month.xlsx"       # file Report CellphoneS YYYYMM.xlsx của THÁNG HIỆN TẠI (nếu không dùng raw dashboard)
+
+
+@st.cache_data(show_spinner="Đang đọc báo cáo tháng trước...", max_entries=2)
+def pr_read_prev(b):
+    import partner_report as pr
+    return pr.parse_prev_ppt(b)
+
+
+@st.cache_data(show_spinner="Đang tính chỉ số tháng hiện tại (file lớn có thể mất 30–60 giây)...", max_entries=2)
+def pr_compute(parts, month, source, only_qc, region_items):
+    import partner_report as pr
+    frames = pr.merge_frames([pr.load_audit(b) for b in parts])
+    if "trade" not in frames and "trade_boc" not in frames:
+        raise ValueError("Không đọc được sheet Trade Audit có cột Result (Yes/No). " + " ".join(frames.get("missing", [])))
+    return pr.compute_metrics(frames, month or None, source, only_qc_done=only_qc, region_map=dict(region_items))
+
+
+def partner_report_ui():
+    import partner_report as pr
+    section("📑 Báo cáo đối tác có so sánh với tháng trước",
+            "Nạp slide báo cáo tháng trước; hệ thống tự lấy dữ liệu tháng hiện tại, tính cùng công thức và xuất PPT 12 slide kèm cột so sánh")
+    c1, c2 = st.columns(2)
+    with c1:
+        up = st.file_uploader("① Slide báo cáo tháng trước (.pptx, đúng mẫu đã gửi đối tác)", type=["pptx"], key="pr_prev_up")
+        if up is not None and st.session_state.get("_pr_prev_sig") != (up.name, up.size):
+            DATA_DIR.mkdir(exist_ok=True)
+            PREV_PPT.write_bytes(up.getvalue())
+            persist(PREV_PPT)
+            st.session_state["_pr_prev_sig"] = (up.name, up.size)
+            st.session_state.pop("pr_out", None)
+        prev = None
+        if PREV_PPT.exists():
+            try:
+                prev = pr_read_prev(PREV_PPT.read_bytes())
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Không đọc được slide tháng trước: {e}")
+        if prev and prev.get("rates"):
+            st.success(f"Đã đọc báo cáo tháng {prev['month']}: " + " · ".join(f"{k} {v * 100:.1f}%" for k, v in prev["rates"].items()))
+        elif PREV_PPT.exists():
+            st.warning("Đọc được file nhưng không thấy bảng KPI / xu hướng. Hãy dùng đúng file báo cáo đối tác (có slide TREND VIEW).")
+        else:
+            st.info("Chưa có slide tháng trước. Nạp file ở trên (ví dụ NEXUS_CellphoneS_Monthly_Audit_Report_10_2026.pptx).")
+    with c2:
+        src = st.radio("② Dữ liệu tháng hiện tại", ["Raw đang nạp trên dashboard (Lần 1 + Lần 2)", "File Report Excel của tháng"],
+                       key="pr_src", help="Raw dashboard chỉ dùng được nếu có cột Result (Yes/No) ở sheet Trade Audit. Nếu không, nạp file Report CellphoneS YYYYMM.xlsx.")
+        parts, source = [], ""
+        if src.startswith("Raw"):
+            parts = [b for b in (st.session_state.get("l1_bytes"), st.session_state.get("l2_bytes")) if b]
+            source = "raw Lần 1 + Lần 2 trên dashboard"
+            st.caption(f"Đang có {len(parts)} file raw." if parts else "Chưa có raw trên dashboard.")
+        else:
+            upx = st.file_uploader("File Report CellphoneS YYYYMM.xlsx", type=["xlsx"], key="pr_xlsx_up")
+            if upx is not None and st.session_state.get("_pr_x_sig") != (upx.name, upx.size):
+                DATA_DIR.mkdir(exist_ok=True)
+                MONTH_XLSX.write_bytes(upx.getvalue())
+                persist(MONTH_XLSX)
+                st.session_state["_pr_x_sig"] = (upx.name, upx.size)
+                st.session_state["_pr_x_name"] = upx.name
+                st.session_state.pop("pr_out", None)
+            if MONTH_XLSX.exists():
+                parts = [MONTH_XLSX.read_bytes()]
+                source = st.session_state.get("_pr_x_name") or "report_month.xlsx"
+                st.caption(f"Đang dùng: {source} ({MONTH_XLSX.stat().st_size / 1e6:.1f}MB)")
+        month = st.text_input("Tháng báo cáo (MM.YYYY, để trống để tự suy ra từ tên Plan)", "", key="pr_month", placeholder="11.2026")
+        only_qc = st.checkbox("Chỉ tính plan QC đã duyệt (khuyến nghị cho báo cáo đối tác)", True, key="pr_onlyqc")
+    if st.button("🧾 Tạo báo cáo đối tác (PPT)", type="primary", key="pr_go", disabled=not parts):
+        try:
+            reg_items = tuple((str(a), str(b)) for a, b in zip(stores["Mã cửa hàng"], stores["Miền"]) if str(b).strip())  # Miền theo DS cửa hàng
+            cur = pr_compute(tuple(parts), month.strip(), source, only_qc, reg_items)
+            if prev and cur.get("month") and prev.get("month") == cur["month"]:
+                st.warning(f"Slide tháng trước ghi {prev['month']} trùng với tháng hiện tại: kiểm tra lại file đã nạp.")
+            with st.spinner("Đang tạo slide..."):
+                st.session_state["pr_out"] = (cur, pr.build_partner_ppt(cur, prev or {}, month.strip() or None))
+        except Exception as e:  # noqa: BLE001
+            st.session_state.pop("pr_out", None)
+            st.error(f"Không tạo được báo cáo: {e}")
+    got = st.session_state.get("pr_out")
+    if got:
+        cur, data = got
+        mm = (cur.get("month") or "").split(".")
+        fname = f"NEXUS_CellphoneS_Monthly_Audit_Report_{mm[0]}_{mm[1]}.pptx" if len(mm) == 2 else "NEXUS_CellphoneS_Monthly_Audit_Report.pptx"
+        for w in cur.get("warnings", []):
+            st.warning(w)
+        pr_ = (prev or {}).get("rates", {})
+        rows = []
+        for k, lab in (("trade", "Trade Audit"), ("plus", "Trade Plus"), ("mystery", "Mystery CPS"), ("dtv", "DTV Trade")):
+            blk = cur.get(k)
+            v = blk["rate"] if blk else None
+            rows.append({"KPI": lab, "Tháng trước": None if pr_.get(k) is None else pr_[k] * 100, "Tháng này": None if v is None else v * 100,
+                         "MoM (điểm %)": None if (v is None or pr_.get(k) is None) else (v - pr_[k]) * 100})
+        show_df(pd.DataFrame(rows), column_config={c: st.column_config.NumberColumn(format="%.1f") for c in ("Tháng trước", "Tháng này", "MoM (điểm %)")})
+        st.download_button(f"📥 Tải {fname}", data=data, file_name=fname, key="pr_dl", type="primary",
+                           mime="application/vnd.openxmlformats-officedocument.presentationml.presentation")
+
+
 def ceo_view():
     rounds = report_rounds()
     H_all = _jload(METRIC_FILE, {})
@@ -7262,6 +7359,7 @@ def ceo_view():
     with T[6]:
         st.caption("File PowerPoint 7 slide: (1) tổng quan một trang kèm điểm cần chú ý, (2) team theo Lần 1 / Lần 2, (3) sai sót 3 hạng mục, "
                    "(4) deadline, (5) nhân sự Field, (6) QC, (7) xu hướng. Biểu đồ là biểu đồ gốc của PowerPoint, sửa được trực tiếp.")
+        safe(partner_report_ui)
         try:
             import pptx  # noqa: F401
             ok_pptx = True
