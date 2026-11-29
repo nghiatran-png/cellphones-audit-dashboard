@@ -7144,7 +7144,7 @@ def pr_compute(parts, month, source, only_qc, region_items):
 def partner_report_ui():
     import partner_report as pr
     section("📑 Báo cáo đối tác có so sánh với tháng trước",
-            "Nạp slide báo cáo tháng trước; hệ thống tự lấy dữ liệu tháng hiện tại, tính cùng công thức và xuất PPT 12 slide kèm cột so sánh")
+            "Nạp slide báo cáo tháng trước; hệ thống tự lấy dữ liệu tháng hiện tại, tính cùng công thức và xuất PPT 33 slide kèm cột so sánh")
     c1, c2 = st.columns(2)
     with c1:
         up = st.file_uploader("① Slide báo cáo tháng trước (.pptx, đúng mẫu đã gửi đối tác)", type=["pptx"], key="pr_prev_up")
@@ -7189,7 +7189,7 @@ def partner_report_ui():
                 st.caption(f"Đang dùng: {source} ({MONTH_XLSX.stat().st_size / 1e6:.1f}MB)")
         month = st.text_input("Tháng báo cáo (MM.YYYY, để trống để tự suy ra từ tên Plan)", "", key="pr_month", placeholder="11.2026")
         only_qc = st.checkbox("Chỉ tính plan QC đã duyệt (khuyến nghị cho báo cáo đối tác)", True, key="pr_onlyqc")
-    if st.button("🧾 Tạo báo cáo đối tác (PPT)", type="primary", key="pr_go", disabled=not parts):
+    if st.button("🧾 Tạo báo cáo đối tác (PPT 33 slide)", type="primary", key="pr_go", disabled=not parts):
         try:
             reg_items = tuple((str(a), str(b)) for a, b in zip(stores["Mã cửa hàng"], stores["Miền"]) if str(b).strip())  # Miền theo DS cửa hàng
             cur = pr_compute(tuple(parts), month.strip(), source, only_qc, reg_items)
