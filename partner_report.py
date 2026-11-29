@@ -15,6 +15,8 @@ partner_report.py  –  Báo cáo tháng cho đối tác CellphoneS (33 slide, c
 """
 from __future__ import annotations
 
+__version__ = "2.0 (33 slide)"
+
 import io
 import math
 import re
